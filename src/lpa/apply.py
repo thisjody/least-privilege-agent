@@ -235,7 +235,7 @@ def _apply_class(eng: Engine, chain: Chain, adapter: Adapter, cid: str, actor: d
 
 
 def _settle_class(eng: Engine, cid: str) -> None:
-    """An auto class becomes 'applied' once every grant in it is removed (or was already gone)."""
+    """An auto class becomes 'applied' once every grant in it is removed (or was found already gone)."""
     with store.tx(eng) as c:
         row = _row(c, cid)
         if not row or row["route"] != "auto" or row["state"] != "pending":
@@ -243,8 +243,9 @@ def _settle_class(eng: Engine, cid: str) -> None:
         gids = json.loads(row["grant_ids"])
         changed = _changed(c, cid)
         done = {r[0] for r in c.execute(select(CH.grant_id).where(CH.class_id == cid, CH.done.is_not(None)))}
-        gone = {r[0] for r in c.execute(select(G.id).where(G.id.in_(gids), G.present.is_(False)))}
-        if all(g in done or (g in gone and g not in changed) for g in gids):
+        # a grant the adapter could not find was never ours to remove: settled by its 'gone' denial, not by present
+        gone = {g for g in gids if g not in changed and _by_idem(c, f"gone:{cid}:{g}")}
+        if all(g in done or g in gone for g in gids):
             c.execute(update(store.classes).where(C.id == cid, C.state == "pending").values(state="applied"))
 
 

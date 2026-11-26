@@ -256,3 +256,20 @@ def test_undo_settles_an_in_flight_apply_itself(w):
     assert not present(w.eng)["a1"] and changes(w)["a1"]["done"] is None
     res = apply.undo(w.eng, w.chain, w.org, class_id=A1, by="ann")
     assert res["ok"] and res["restored"] == 1 and present(w.eng)["a1"]
+
+
+class Blind(FakeOrg):
+    """Cannot see chosen grants (e.g. a user assigned through a group): snapshot says absent, the store says present."""
+    hidden: set = set()
+
+    def snapshot(self, grant):
+        return {"present": False} if grant.id in self.hidden else super().snapshot(grant)
+
+
+def test_a_class_with_an_unseen_grant_still_settles(w):
+    org = Blind(w.eng)
+    org.hidden = {"a1"}
+    apply.run_auto(w.eng, w.chain, org, today=D0)
+    apply.run_auto(w.eng, w.chain, org, today=D1)
+    assert present(w.eng)["a1"] and "a1" not in changes(w)            # never claimed, never marked removed
+    assert class_row(w.eng, A1)["state"] == "applied"

@@ -98,6 +98,7 @@ class OktaAdapter:
         remaining, reset = self._rl.get(family, (1, 0.0))
         if remaining <= 0:
             self._sleep(min(120.0, max(1.0, reset - self._now())))   # a reset already past (clock skew) still waits
+            self._rl[family] = (1, 0.0)   # waited once; the next response's headers say what is left
 
     def _note_rl(self, family: str, r: requests.Response) -> None:
         try:
