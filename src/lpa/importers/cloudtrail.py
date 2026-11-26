@@ -16,6 +16,7 @@ import gzip
 import hashlib
 import json
 import re
+import zlib
 from collections import Counter
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
@@ -31,6 +32,9 @@ KIND_OF_TYPE = {"Root": "break_glass", "AssumedRole": "service", "IAMUser": "emp
 SERVICE_ADMIN = ("iam.*", "sts.*", "organizations.*", "kms.*")
 ADMIN_ACTIONS = ("Delete*", "Attach*", "Detach*", "Put*Policy", "Disable*", "Stop*", "Terminate*")
 WRITE_ACTIONS = ("Create*", "Put*", "Update*", "Modify*", "Tag*", "Untag*", "Start*", "Run*")
+# Identity types named in skip reasons as themselves; anything else counts as "other" (the value is data).
+_KNOWN_DROPPED_TYPES = frozenset({"AWSService", "AWSAccount", "Anonymous", "anonymous", "Unknown", "FederatedUser",
+                                  "SAMLUser", "WebIdentityUser", "IdentityCenterUser", "Directory"})
 _ASSUMED = re.compile(r"^(arn:aws[a-z-]*:sts::\d{12}:assumed-role/[^/]+)/[^/]+$")
 _TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 
@@ -61,7 +65,7 @@ def principal_of(identity: Any) -> tuple[str, str] | str:
         return "identity_missing"
     t = identity["type"]
     if t not in KIND_OF_TYPE:
-        return f"identity_type:{t}"
+        return f"identity_type:{t if t in _KNOWN_DROPPED_TYPES else 'other'}"
     arn = identity.get("arn")
     if not isinstance(arn, str) or not arn:
         return "arn_missing"
@@ -99,7 +103,7 @@ def _records(f: Path, raw: Path) -> list[Any]:
     try:
         with gzip.open(f, "rt", encoding="utf-8") as fh:
             doc = json.load(fh)
-    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as e:
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ImportFailed(f"{f.relative_to(raw)}: not a gzipped CloudTrail chunk ({e})") from e
     if not isinstance(doc, dict) or set(doc) != {"Records"} or not isinstance(doc["Records"], list):
         raise ImportFailed(f"{f.relative_to(raw)}: a chunk must be exactly {{\"Records\": [...]}}")
