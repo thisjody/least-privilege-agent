@@ -1,0 +1,253 @@
+"""The Okta adapter against the HTTP-level fake: 429/backoff, pagination, lost responses, ids, the System Log.
+Live checks at the bottom run only with OKTA_ORG_URL and OKTA_API_TOKEN set."""
+from __future__ import annotations
+
+import json
+import os
+from datetime import date, datetime, timezone
+
+import pytest
+import requests
+from sqlalchemy import update
+
+from apply_world import Spec, build, present
+from okta_fake import FakeClock, OktaFake
+from lpa import apply, store
+from lpa.adapters.base import AdapterError
+from lpa.adapters.okta import OktaAdapter, OktaError
+from lpa.models import Grant, Template
+
+BASE = "https://fake.okta.test"
+TOKEN = "fake-token-for-tests"   # not a credential: the fake accepts whatever it is built with
+
+
+def org(n: int = 7, page_size: int = 2, rate_limit: int = 100):
+    clock = FakeClock()
+    fake = OktaFake(token=TOKEN, clock=clock, base_url=BASE, page_size=page_size, max_limit=page_size,
+                    rate_limit=rate_limit)
+    for i in range(n):
+        fake.seed_app_user("0oa1", f"00u{i}", {"role": "editor", "privilege": "write", "seat": i})
+    fake.seed_app_user("0oa1", "00u90", {"role": "viewer"}, scope="GROUP")   # via a group: not a direct grant
+    clock.sleep(60)
+    return fake, clock
+
+
+def adapter(fake, clock, **kw) -> OktaAdapter:
+    s = requests.Session()
+    s.mount(BASE, fake)
+    return OktaAdapter(BASE, TOKEN, apps=["0oa1"], session=s, sleep=clock.sleep, now=clock.now, **kw)
+
+
+def g(i: int) -> Grant:
+    return Grant(id=f"g{i}", user=f"00u{i}", app="0oa1", permset="editor", privilege="write")
+
+
+def removes(fake):
+    return [e for e in fake.events if e["eventType"] == "application.user_membership.remove"]
+
+
+def test_lists_direct_grants_across_pages():
+    fake, clock = org()
+    gs = adapter(fake, clock).list_grants()
+    assert [x.user for x in gs] == sorted(f"00u{i}" for i in range(7))
+    assert {(x.permset, x.privilege, x.via) for x in gs} == {("editor", "write", "DIRECT")}
+    pages = [p for m, p in fake.requests if p.startswith("/api/v1/apps/0oa1/users")]
+    assert len(pages) == 4 and any("after=" in p for p in pages)
+
+
+def test_unknown_privilege_is_treated_as_admin():
+    fake, clock = org(n=0)
+    fake.seed_app_user("0oa1", "00u5", {"role": "ops"})
+    assert adapter(fake, clock).list_grants()[0].privilege == "admin"
+
+
+def test_refuses_a_next_link_to_another_host():
+    fake, clock = org()
+    fake.next_link_host = "attacker.example"
+    with pytest.raises(OktaError) as e:
+        adapter(fake, clock).list_grants()
+    assert "next link" in str(e.value)
+    assert set(fake.seen_auth_hosts) == {"fake.okta.test"}            # the token never left the org
+
+
+def test_retries_429_after_reset():
+    fake, clock = org()
+    fake.throttle_next(3)
+    t0 = clock.now()
+    a = adapter(fake, clock)
+    assert len(a.list_grants()) == 7
+    assert clock.now() >= (int(t0) // 60 + 1) * 60 and a.stats["throttled"] == 3
+
+
+def test_gives_up_after_bounded_429s():
+    fake, clock = org()
+    fake.throttle_next(100)
+    with pytest.raises(OktaError) as e:
+        adapter(fake, clock, max_retries=4).list_grants()
+    assert e.value.status == 429 and e.value.code == "E0000047"
+    assert isinstance(e.value, AdapterError)
+
+
+def test_waits_when_remaining_is_zero_instead_of_spending_a_429():
+    fake, clock = org(page_size=1, rate_limit=3)
+    a = adapter(fake, clock)
+    assert len(a.list_grants()) == 7 and a.stats["throttled"] == 0
+
+
+def test_dropped_delete_response_counts_as_our_removal():
+    fake, clock = org()
+    fake.drop_response("DELETE", "/api/v1/apps/0oa1/users/00u3")
+    prior = adapter(fake, clock).remove(g(3))
+    assert prior == {"present": True, "app_user": {"scope": "USER",
+                                                   "profile": {"role": "editor", "privilege": "write", "seat": 3}}}
+    assert len(removes(fake)) == 1 and "00u3" not in fake.app_users["0oa1"]
+
+
+def test_timeout_after_commit_counts_as_our_removal():
+    fake, clock = org()
+    fake.timeout("DELETE", "/api/v1/apps/0oa1/users/00u2", committed=True)
+    prior = adapter(fake, clock).remove(g(2))
+    assert "already" not in prior and len(removes(fake)) == 1
+
+
+def test_remove_of_an_absent_grant_is_already():
+    fake, clock = org()
+    assert adapter(fake, clock).remove(g(42)) == {"present": False, "app_user": None, "already": True}
+    assert fake.events == []
+
+
+def test_a_group_assignment_is_not_a_direct_grant():
+    fake, clock = org()
+    a = adapter(fake, clock)
+    assert a.exists(g(90)) is False
+    assert a.remove(g(90))["already"] and "00u90" in fake.app_users["0oa1"]
+
+
+def test_dropped_restore_response_restores_once_exactly():
+    fake, clock = org()
+    a = adapter(fake, clock)
+    prior = a.remove(g(4))
+    fake.drop_response("POST", "/api/v1/apps/0oa1/users")
+    a.restore(g(4), prior)
+    a.restore(g(4), prior)
+    adds = [e for e in fake.events if e["eventType"] == "application.user_membership.add"]
+    assert len(adds) == 1
+    assert fake.app_users["0oa1"]["00u4"] == {"scope": "USER",
+                                              "profile": {"role": "editor", "privilege": "write", "seat": 4}}
+
+
+def test_no_response_at_all_is_an_adapter_error():
+    fake, clock = org()
+    for _ in range(3):
+        fake.drop_response("DELETE", "/api/v1/apps/0oa1/users/00u1")
+    a = adapter(fake, clock, max_retries=0)
+    with pytest.raises(AdapterError):
+        a.remove(g(1))
+    assert a.exists(g(1)) is False                                    # it committed; exists() tells the caller
+
+
+@pytest.mark.parametrize("bad", ["../users", "00u1/../../x", "a b", "", "00u1?x=1", "user@example.test"])
+def test_rejects_ids_that_are_not_okta_ids(bad):
+    fake, clock = org()
+    a = adapter(fake, clock)
+    with pytest.raises(ValueError):
+        a.remove(Grant(id="x", user=bad, app="0oa1", permset="r", privilege="read"))
+    with pytest.raises(ValueError):
+        a.restore(Grant(id="x", user="00u1", app=bad, permset="r", privilege="read"), {"present": True})
+    assert fake.requests == []
+
+
+def test_refuses_group_grants_plain_http_and_empty_token():
+    fake, clock = org()
+    with pytest.raises(ValueError):
+        adapter(fake, clock).remove(Grant("x", "00u1", "0oa1", "r", "read", via="GROUP", group="00g1"))
+    with pytest.raises(ValueError):
+        OktaAdapter("http://fake.okta.test", "t")
+    with pytest.raises(ValueError):
+        OktaAdapter("https://fake.okta.test/api", "t")
+    with pytest.raises(ValueError):
+        OktaAdapter(BASE, "")
+
+
+def test_errors_are_data_and_the_token_is_not_in_repr():
+    fake, clock = org()
+    s = requests.Session()
+    s.mount(BASE, fake)
+    bad = OktaAdapter(BASE, "wrong", apps=["0oa1"], session=s, sleep=clock.sleep, now=clock.now)
+    with pytest.raises(OktaError) as e:
+        bad.list_grants()
+    assert e.value.status == 401 and e.value.code == "E0000011"
+    assert "wrong" not in repr(bad) and TOKEN not in repr(adapter(fake, clock))
+
+
+def test_from_env():
+    a = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_API_TOKEN": "t", "OKTA_APPS": "0oa1, 0oa2"})
+    assert "0oa2" in repr(a)
+    with pytest.raises(ValueError) as e:
+        OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_APPS": ""})
+    assert "OKTA_API_TOKEN" in str(e.value) and "OKTA_APPS" in str(e.value)
+
+
+def test_usage_reads_sign_ons_from_the_system_log_across_pages():
+    fake, clock = org()
+    for i, day in enumerate(["2026-11-01", "2026-11-01", "2026-11-03", "2026-11-09"]):
+        fake.sso(f"00u{i % 2}", "0oa1", f"{day}T10:00:0{i}.000Z")
+    fake.sso("00u1", "0oa9", "2026-11-02T10:00:00.000Z")              # an app we don't watch
+    a = adapter(fake, clock)
+    got = a.usage(datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 11, 5, tzinfo=timezone.utc))
+    assert got == [("00u0", "0oa1", date(2026, 11, 1)), ("00u0", "0oa1", date(2026, 11, 3)),
+                   ("00u1", "0oa1", date(2026, 11, 1))]
+    assert sum(1 for _, p in fake.requests if p.startswith("/api/v1/logs")) == 2
+
+
+def test_apply_and_undo_through_okta_with_a_storm_and_a_lost_response(tmp_path):
+    """One removal event and one apply_done per grant; undo puts the exact profile back."""
+    fake, clock = org(n=3)
+    spec = Spec("0oa1|editor|unused", "LOW", ("00u0", "00u1", "00u2"), 0, 10, "auto")
+    w = build(tmp_path, {"editor": Template("editor", "ann", auto=True, threshold=0.1, ceiling="LOW")}, [spec])
+    with w.eng.begin() as c:   # the grants' users are the Okta user ids
+        for gid in spec.gids:
+            c.execute(update(store.grants).where(store.grants.c.id == gid).values(user=gid))
+    before = json.loads(json.dumps(fake.app_users))
+    fake.throttle_next(2)
+    fake.drop_response("DELETE", "/api/v1/apps/0oa1/users/00u1")
+    a = adapter(fake, clock)
+    apply.run_auto(w.eng, w.chain, a, today=date(2026, 11, 26))
+    assert len(removes(fake)) == 3 and not any(present(w.eng).values())
+    assert sum(1 for r in w.chain.all() if r["body"]["kind"] == "apply_done") == 3
+    apply.undo(w.eng, w.chain, a, class_id=spec.cid, by="ann")
+    assert fake.app_users == before
+
+
+# ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------
+live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and os.environ.get("OKTA_API_TOKEN")),
+                          reason="needs OKTA_ORG_URL and OKTA_API_TOKEN")
+
+
+@pytest.mark.live
+@live
+def test_live_reads():
+    env = dict(os.environ)
+    env.setdefault("OKTA_APPS", os.environ.get("OKTA_TEST_APP_ID", "") or "none")
+    a = OktaAdapter(env["OKTA_ORG_URL"], env["OKTA_API_TOKEN"],
+                    apps=[x for x in env["OKTA_APPS"].split(",") if x and x != "none"])
+    assert isinstance(a.list_grants(), list)
+    now = datetime.now(timezone.utc)
+    assert isinstance(a.usage(now.replace(hour=0, minute=0, second=0, microsecond=0), now), list)
+
+
+@pytest.mark.live
+@live
+@pytest.mark.skipif(not (os.environ.get("OKTA_TEST_APP_ID") and os.environ.get("OKTA_TEST_USER_ID")),
+                    reason="needs OKTA_TEST_APP_ID and OKTA_TEST_USER_ID (a direct assignment it may remove)")
+def test_live_remove_and_restore_round_trip():
+    a = OktaAdapter(os.environ["OKTA_ORG_URL"], os.environ["OKTA_API_TOKEN"])
+    gr = Grant("live", os.environ["OKTA_TEST_USER_ID"], os.environ["OKTA_TEST_APP_ID"], "assigned", "read")
+    prior = a.snapshot(gr)
+    assert prior["present"], "the test user must hold a direct assignment to the test app"
+    try:
+        assert a.remove(gr) == prior and not a.exists(gr)
+        assert a.remove(gr)["already"]
+    finally:
+        a.restore(gr, prior)
+    assert a.snapshot(gr) == prior
