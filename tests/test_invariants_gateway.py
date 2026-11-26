@@ -77,8 +77,10 @@ class FlakyChain(Chain):
 
 
 call_st = st.tuples(st.sampled_from(USERS), st.sampled_from(AGENTS), st.sampled_from(TOOLS),
-                    st.sampled_from(APPS + [None]), st.booleans())
-mode_st = st.sampled_from(["local", "http", "timeout", "500", "garbage", "no_answer", "raise", "lying"])
+                    st.sampled_from(APPS + [None]), st.sampled_from([False, False, False, True]))
+# Healthy modes weighted up, and policies drawn both sparse and near-complete, so allowed calls are common too.
+mode_st = st.sampled_from(["local", "http"] * 3 + ["timeout", "500", "garbage", "no_answer", "raise", "lying"])
+tuples_st = st.one_of(st.sets(st.sampled_from(ALL)), st.sets(st.sampled_from(ALL), max_size=12).map(lambda s: set(ALL) - s))
 
 
 def make_authz(mode: str, tuples: set):
@@ -91,8 +93,8 @@ def make_authz(mode: str, tuples: set):
     return http_authz(tuples, "" if mode == "http" else mode)
 
 
-@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(tuples=st.sets(st.sampled_from(ALL), max_size=40), calls=st.lists(call_st, min_size=1, max_size=12),
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(tuples=tuples_st, calls=st.lists(call_st, min_size=1, max_size=12),
        mode=mode_st)
 def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monkeypatch_session):
     completed: list[tuple] = []
@@ -127,7 +129,7 @@ def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monk
 
 
 @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(tuples=st.sets(st.sampled_from(ALL), max_size=40), user=st.sampled_from(USERS + [""]), mode=mode_st)
+@given(tuples=tuples_st, user=st.sampled_from(USERS + [""]), mode=mode_st)
 def test_tools_list_never_shows_a_disallowed_tool(tuples, user, mode):
     authz = make_authz(mode, tuples)
     healthy = mode in ("local", "http")
