@@ -278,3 +278,24 @@ def test_partly_applied_class_drops_grants_that_are_used_again(eng):
     row = next(r for r in rows(eng) if r["id"] == "X|P|unused")
     assert json.loads(row["grant_ids"]) == ["ga"] and out["X|P|unused"].grant_ids == ("ga",)
     assert row["state"] == "pending"
+
+
+def test_new_candidates_after_an_answer_form_a_new_batch(eng):
+    """An answered class is final, but access that becomes unused later still gets decided: as batch #2 of the
+    same key, holding only the new grants. A rejected grant is never proposed again."""
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    first = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    with store.tx(eng) as c:
+        c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="rejected"))
+        store.put_users(c, [User("n", "employee", "eng")])
+        store.put_grants(c, [Grant("gn", "n", "X", "P", "read", granted_on=OLD)])
+    out = {d.cid: d for d in run(eng, chain)}
+    assert "X|P|unused" not in out and "X|P|unused#2" in out
+    assert out["X|P|unused#2"].grant_ids == ("gn",)
+    assert out["X|P|unused#2"].key == ClassKey("X", "P", "unused")
+    assert not set(json.loads(first["grant_ids"])) & set(out["X|P|unused#2"].grant_ids)
+    again = {d.cid for d in run(eng, chain)}
+    assert "X|P|unused#2" in again and "X|P|unused#3" not in again     # the open batch is reused, not multiplied
+    assert verify(chain.all(), chain.signer.public_key) == []

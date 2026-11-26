@@ -117,12 +117,19 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
     so a stale proposal never reaches a class. Same evidence and decision twice is a no-op. New evidence for an open
     (pending) class replaces its row. An open class keeps the grants already removed under it (so a class part-way
     through its daily cap keeps its record) and is withdrawn only when it has no grants left at all. An answered
-    class (any state but pending) is final and left alone, and is not in the result."""
+    class (any state but pending) is final and left alone, and is not in the result; its grants are never proposed
+    again (a rejection sticks). Grants that become candidates later form a new batch of the same key, ``<key>#N``."""
     with eng.connect() as c:
         live = {(p.grant_id, p.reason) for p in rules.candidates(c, today=today)}
         props = [p for p in store.all_proposals(c) if (p.grant_id, p.reason) in live]
-        states = dict(c.execute(select(store.classes.c.id, store.classes.c.state)).all())
+        rows = c.execute(select(store.classes.c.id, store.classes.c.state, store.classes.c.grant_ids)).all()
+        states = {cid: st for cid, st, _ in rows}
         final = {cid for cid, st in states.items() if st != "pending"}
+        answered = {g for cid, st, gids in rows if st != "pending" for g in json.loads(gids)}
+        open_row = {ClassKey.parse(cid): cid for cid, st in states.items() if st == "pending"}
+        batches: dict[ClassKey, int] = defaultdict(int)
+        for cid in states:
+            batches[ClassKey.parse(cid)] += 1
         applied: dict[str, set[str]] = defaultdict(set)
         for gid, cid in c.execute(select(store.changes.c.grant_id, store.changes.c.class_id)):
             applied[cid].add(gid)
@@ -132,7 +139,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
         sev_of: dict[str, Severity] = {}
         pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
-            if p.grant_id in grants:
+            if p.grant_id in grants and p.grant_id not in answered:
                 gr = grants[p.grant_id]
                 pairs.append((gr.id, ClassKey(gr.app, gr.permset, p.reason)))
         for gid, key in pairs:
@@ -141,23 +148,22 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
                 sev_of[gid] = severity(grants[gid], kinds.get(grants[gid].user, "employee"))
         out = []
         for key in sorted(groups, key=ClassKey.id):
-            if key.id() in final:
-                continue
+            cid = open_row.get(key) or (key.id() if not batches[key] else f"{key.id()}#{batches[key] + 1}")
             ids = tuple(sorted(groups[key]))
             sev = max((sev_of[i] for i in ids), key=SEVERITY_ORDER.__getitem__)
             r = replay(c, key, today=today)
             rt, why = route(store.get_template(c, key.permset), sev, r)
-            out.append(DecidedClass(key, sev, ids, r, rt, why))  # type: ignore[arg-type]
+            out.append(DecidedClass(key, sev, ids, r, rt, why, cid))  # type: ignore[arg-type]
     for d in out:
         _write(eng, chain, d)
     for cid in sorted(set(states) - final):
-        if ClassKey.parse(cid) not in groups:
+        if ClassKey.parse(cid) not in groups or open_row.get(ClassKey.parse(cid)) != cid:
             _withdraw(eng, chain, cid)
-    return sorted(out, key=lambda d: (-SEVERITY_ORDER[d.severity], d.route != "card", d.key.id()))
+    return sorted(out, key=lambda d: (-SEVERITY_ORDER[d.severity], d.route != "card", d.cid))
 
 
 def _write(eng: Engine, chain: Chain, d: DecidedClass) -> None:
-    cid, h = d.key.id(), evidence_hash(d.key, d.grant_ids, d.replay, d.severity)
+    cid, h = d.cid or d.key.id(), evidence_hash(d.key, d.grant_ids, d.replay, d.severity)
     cl = store.classes
     with eng.begin() as c:
         prior = c.execute(select(cl.c.evidence_hash, cl.c.state, cl.c.route, cl.c.why)

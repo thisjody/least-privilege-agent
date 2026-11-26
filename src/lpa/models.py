@@ -56,7 +56,9 @@ class ClassKey:
 
     @classmethod
     def parse(cls, s: str) -> "ClassKey":
-        a, p, r = s.split("|")
+        """A class row id is the key's id, plus ``#N`` for the Nth batch of the same key (a later batch holds grants
+        that became candidates after an earlier batch was answered)."""
+        a, p, r = s.split("#", 1)[0].split("|")
         return cls(a, p, r)
 
 
@@ -91,6 +93,7 @@ class DecidedClass:
     replay: Replay
     route: Literal["auto", "card"]
     why: str                        # one plain sentence: why it routed where it did
+    cid: str = ""                   # the classes row id (key id, or key id + "#N" for a later batch)
 
 
 def to_dict(obj: Any) -> dict[str, Any]:
