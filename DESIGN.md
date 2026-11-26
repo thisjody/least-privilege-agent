@@ -1,0 +1,121 @@
+# DESIGN: what exists, and the contracts between parts
+
+## The story
+An IAM admin can't approve 10,000 suggestions. An agent proposes taking away access nobody uses.
+- **Grouping.** Proposals come grouped by class: (app, permission set, reason).
+- **Replay.** Each class is replayed against a year of history: "0 of 340 would have broken."
+- **Routing.** A class goes automatically if its permission set's template trusts it. Otherwise it becomes one card for that permission set's approver, riskiest first.
+- **Limits on the agent.** The agent has no apply tool. Every call it makes is checked against OpenFGA for a named person. Every call and every change is a signed receipt, and every change has an undo.
+
+## Invariants (tests/test_invariants*.py prove these)
+1. **I1, authority.** No grant changes unless:
+   - its class cleared its template on the evidence shown, or
+   - the named approver said yes to that exact evidence (the class's `evidence_hash`).
+
+   Each change has exactly one `apply_done` receipt, and undo restores exactly what was there before.
+2. **I2, the gateway.** The agent never completes a tool call that OpenFGA didn't allow for the named user. The gateway fails closed: any error means deny. No apply tool exists for the agent.
+3. **I3, the record.**
+   - The receipt chain verifies.
+   - A crash at any point in apply or undo never applies twice and never loses a receipt. `reconcile()` finishes or rolls forward every in-flight change.
+
+## Layout
+```
+src/lpa/
+  models.py      nouns (frozen dataclasses)                          [foundation, Er]
+  store.py       every shared table; SQLite default, Postgres by URL [foundation, Er]
+  receipts.py    Signer, Chain.append(kind, actor, subject, data, idem, conn), verify()  [foundation, Er]
+  seed.py        synthetic org                                       [part D: data+decide]
+  importers/cloudtrail.py  flaws.cloud CloudTrail -> users/grants/usage [part D]
+  rules.py       candidates(): the deterministic evidence behind propose_cut [part D]
+  decide.py      severity, replay, route; writes classes + decide receipts [part D]
+  adapters/base.py, fake.py, okta.py   remove/restore one grant        [part A: apply]
+  apply.py       run_auto, approve, undo, reconcile                   [part A]
+  policy/model.fga, policy/authz.py   OpenFGA model + Authorizer       [part G: gateway+agent]
+  gateway/hooks.py   Arcade Contextual Access webhook server (/access /pre /post /health) [part G]
+  gateway/core.py    gate_call(): the one function both the hooks and the in-repo test path call [part G]
+  agent/tools.py, agent/run.py   arcade-mcp tools + Claude Agent SDK runner [part G]
+  web/app.py, web/templates/     server-rendered dashboard            [part W: dashboard]
+  cli.py         lpa seed | propose | decide | auto | serve | hooks | verify | reconcile [integration, Er]
+```
+
+## Contracts (code against these exactly; don't change one without telling Er)
+
+### Receipts (exists)
+- `Chain(eng, signer).append(kind, *, actor={"user":..., "agent":...}, subject=str, data=dict, idem=None, conn=None) -> dict`.
+- Pass `conn=` to write the receipt in the same transaction as the state change it records.
+- `kind` is one of `receipts.KINDS`.
+- `idem` makes the append idempotent forever.
+- Actor conventions:
+  - the agent acting for a person: `{"user": <person>, "agent": "lpa-agent"}`;
+  - the system: `{"user": "system", "agent": "lpa"}`;
+  - an approver: `{"user": <approver>, "agent": "dashboard"}`.
+
+### Part D: data and decide
+- `seed.seed(eng, *, seed: int = 7, today: date, n_grants: int = 12000, days: int = 365) -> dict` writes users, grants, usage and templates, and returns counts.
+  - It is deterministic for a given seed.
+  - It includes the real mess: contractors (some past end date), seasonal access (used one quarter a year), break-glass accounts (rarely used, admin), quarterly jobs (service accounts used every ~90 days), departed users (inactive).
+  - At the defaults it yields about 9,800 candidate cuts and about 14 classes. Of those, about 9 are auto-eligible under the seeded templates and 5 are cards across 3 severity tiers. Numbers come from the generator, never hard-coded in the UI.
+- `rules.candidates(c, *, today, app=None, permset=None, window_days=90) -> list[Proposal]` returns the deterministic evidence. Reasons are `models.REASONS`. Evidence keys include `last_used` (iso or null), `window_days`, `days_seen`, and `user_kind`.
+- `decide.severity(grant) -> Severity`. It is driven by privilege (`admin` → HIGH, `write` → MED, `read` → LOW), and a break_glass or service user raises it one level.
+- `decide.replay(c, key: ClassKey, *, today, window_days=90, horizon_days=30) -> Replay`. At each past monthly cut date the history allows, apply the same rule to the same class. n is the grants it would have cut; k is those whose user used the app within `horizon_days` after the cut. `days_seen` is the history span.
+- `decide.decide(eng, chain, *, today) -> list[DecidedClass]`.
+  - It groups `store.proposals` by ClassKey.
+  - Class severity is the max over its grants.
+  - Route: `auto` iff the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, and `replay.rate <= template.threshold`. Otherwise `card`.
+  - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
+  - It is idempotent per (class id, evidence_hash).
+- The CloudTrail importer is ported from `archive/v1:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
+
+### Part A: apply and undo
+- `adapters.base.Adapter` (Protocol):
+  - `remove(grant: Grant) -> dict` returns `prior`: exactly what restore needs. It is idempotent: removing an absent grant returns the same prior shape, plus `already: True`.
+  - `restore(grant: Grant, prior: dict) -> None` is idempotent.
+  - `exists(grant: Grant) -> bool`.
+- `adapters.fake.FakeOrg(eng)` works on the `grants.present` column. It has fault hooks: `crash_before`, `crash_after` and `lose_response`. These are callables or counters that raise `Crash` at the named point. They model a lost response the way Okta does it (the change committed, the client never heard).
+- `adapters.okta.OktaAdapter` is ported from `archive/v1:src/lpa/adapters/okta.py`, cut to remove and restore one assignment plus read grants and System Log. Live tests are marked `live` and need `OKTA_ORG_URL` and `OKTA_API_TOKEN`.
+- `apply.run_auto(eng, chain, adapter, *, today) -> dict`. For every class with `route='auto'` and `state='pending'`, it applies up to that permission set's `daily_cap` (counted from today's `apply_done` receipts). Anything over the cap gets a `denied` receipt and waits.
+- `apply.approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()) -> dict`.
+  - `answer` is in `{approved, approved_except, rejected}`.
+  - It refuses unless `approver == template.approver` and `evidence_hash` equals the row's current hash. A stale card is refused.
+  - It writes an `approve` receipt, then applies (minus `except_ids`).
+- `apply.undo(eng, chain, adapter, *, class_id, by) -> dict`. It restores every applied grant in the class from `changes.prior`. **If the class went auto, it also sets that template's `auto` to false and writes a `template_edit` receipt** (the drift guard).
+- The change protocol, per grant, keyed by receipt id:
+  1. In one transaction, write the `apply_intent` receipt (idem `apply:{class_id}:{grant_id}`) and the `changes` row with `done=null`, `prior`.
+  2. Call `adapter.remove`.
+  3. In one transaction, write `apply_done` (idem `done:{intent_id}`), set `changes.done` and set `grants.present=false`.
+
+  Undo is symmetrical (idems `undo:{apply_done_id}` and `undone:{undo_intent_id}`).
+- `apply.reconcile(eng, chain, adapter) -> dict` finds intents without a done receipt, asks `adapter.exists`, and writes the missing done receipt (or re-runs the step). It is safe to run any number of times.
+
+### Part G: policy, gateway and agent
+- `policy/model.fga` is one OpenFGA model (DSL). It covers people's app grants and the agent's tool grants; the agent's permissions are one more permission set. The tuple shape is `user:<id> can_call tool:<name>` for a person allowing the agent to act, `agent:<id> ...`, and tools scoped to resources.
+- `policy.authz.Authorizer` (Protocol): `check(user, agent, tool, resource) -> Decision(allowed: bool, reason: str)`.
+  - `OpenFGAAuthorizer(url, store_id, model_id)` makes an HTTP Check. Any error or timeout returns deny.
+  - `LocalAuthorizer(tuples)` evaluates the same model's relations in-process (faithful fake). A contract test runs the same cases against both when `OPENFGA_URL` is set; on lid, run the real `openfga` binary.
+- `gateway.core.gate_call(authz, chain, *, user, agent, tool, resource, args) -> Decision` writes a `call` receipt (allowed or denied) before returning. If the receipt can't be written, it denies. `filter_tools(authz, user, agent, tools) -> list` backs `tools/list` filtering.
+- `gateway.hooks` is a Starlette app implementing Arcade Contextual Access webhooks per `ArcadeAI/schemas logic_extensions/http/1.0/schema.yaml` (fetch and pin it).
+  - Routes: `/access` (tool visibility, filtered by authz), `/pre` (deny or allow the call via gate_call), `/post` (seal: a `call` receipt for the result), `/health`.
+  - Auth is a Bearer token from `LPA_HOOK_TOKEN`, compared in constant time.
+  - Any exception means deny.
+- `agent/tools.py` defines four arcade-mcp tools: `list_grants`, `usage_summary`, `list_groups` (read only, class-level summaries), and `propose_cut(app, permset, reason)`.
+  - `propose_cut` writes proposals by calling `rules.candidates` for that class and stores them, with one `propose` receipt per class (subject = class id, data = grant count + evidence summary).
+  - There is NO apply tool.
+- `agent/run.py` runs a Claude Agent SDK agent with those tools. Model ids come from env. The test path runs the tools directly, with no model.
+
+### Part W: dashboard
+- `web.app.create_app(eng, chain, adapter, *, today) -> Starlette`. It is server-rendered with Jinja2 and has no SPA and no JS framework.
+  - **Cards**: pending card classes, riskiest first, with the replay line in plain words, sample grants, and approve / approve-except (checkboxes) / reject buttons. It posts `evidence_hash`.
+  - **Applied**: auto and approved classes with an undo button.
+  - **Templates**: edit approver, auto, threshold, ceiling and daily cap; each save writes a `template_edit` receipt.
+  - **Receipts**: the latest receipts, and the `verify` result.
+  - The header always says "History: N days" (from `store.history_span`).
+- Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`.
+- CSRF token on every POST.
+- The words are plain admin words. No "invariant" and no "receipt chain" in the UI. Say "record" and "signed".
+
+## Not in scope (cut, see the plan)
+- canary, snooze, escalation, denial pause;
+- sub-agent delegation;
+- GCP layer, Quickwit;
+- CERT importer, judge, AgentDojo;
+- load and soak claims.

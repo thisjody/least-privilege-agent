@@ -1,0 +1,182 @@
+"""Storage. SQLite by default (zero setup), Postgres by URL. SQLAlchemy Core, no ORM.
+
+Every table the parts share is defined here, so a part never invents its own copy of shared state.
+"""
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import date
+from typing import Any
+
+from sqlalchemy import (Boolean, Column, Date, Float, Integer, MetaData, String, Table, Text, UniqueConstraint,
+                        create_engine, event, insert, select, text)
+from sqlalchemy.engine import Connection, Engine
+
+from lpa.models import Grant, Proposal, Template, User
+
+meta = MetaData()
+
+users = Table("users", meta,
+              Column("id", String, primary_key=True),
+              Column("kind", String, nullable=False),
+              Column("department", String, nullable=False),
+              Column("active", Boolean, nullable=False, default=True),
+              Column("manager", String))
+
+grants = Table("grants", meta,
+               Column("id", String, primary_key=True),
+               Column("user", String, nullable=False, index=True),
+               Column("app", String, nullable=False, index=True),
+               Column("permset", String, nullable=False, index=True),
+               Column("privilege", String, nullable=False),
+               Column("via", String, nullable=False),
+               Column("grp", String),
+               Column("granted_on", Date),
+               # present = the grant exists now; removed by an applied change; restored by its undo
+               Column("present", Boolean, nullable=False, default=True))
+
+# One row per (user, app, day) the user used the app. Live Okta keeps 90 days; the nightly snapshot builds the year.
+usage = Table("usage", meta,
+              Column("user", String, nullable=False),
+              Column("app", String, nullable=False),
+              Column("day", Date, nullable=False),
+              UniqueConstraint("user", "app", "day", name="usage_once"))
+
+templates = Table("templates", meta,
+                  Column("permset", String, primary_key=True),
+                  Column("approver", String, nullable=False),
+                  Column("auto", Boolean, nullable=False),
+                  Column("threshold", Float, nullable=False),
+                  Column("ceiling", String, nullable=False),
+                  Column("daily_cap", Integer, nullable=False))
+
+proposals = Table("proposals", meta,
+                  Column("grant_id", String, primary_key=True),
+                  Column("reason", String, nullable=False),
+                  Column("evidence", Text, nullable=False),   # JSON
+                  Column("receipt", String))                  # the propose receipt id
+
+# A decided class: auto or card. A card's state moves pending -> approved / approved_except / rejected.
+classes = Table("classes", meta,
+                Column("id", String, primary_key=True),       # ClassKey.id()
+                Column("severity", String, nullable=False),
+                Column("grant_ids", Text, nullable=False),    # JSON list
+                Column("replay_k", Integer, nullable=False),
+                Column("replay_n", Integer, nullable=False),
+                Column("days_seen", Integer, nullable=False),
+                Column("route", String, nullable=False),
+                Column("why", Text, nullable=False),
+                Column("state", String, nullable=False, default="pending"),
+                Column("evidence_hash", String, nullable=False),  # what the approver saw; approval binds to it
+                Column("decided_receipt", String))
+
+receipts = Table("receipts", meta,
+                 Column("seq", Integer, primary_key=True, autoincrement=False),
+                 Column("id", String, nullable=False, unique=True),
+                 Column("idem", String, unique=True),         # idempotency key; one receipt per key, ever
+                 Column("kind", String, nullable=False, index=True),
+                 Column("subject", String, index=True),
+                 Column("doc", Text, nullable=False))         # the full signed receipt, canonical JSON
+
+# Change state per grant: which receipt removed it, which restored it. Apply/undo are keyed by receipt id.
+changes = Table("changes", meta,
+                Column("grant_id", String, primary_key=True),
+                Column("class_id", String, nullable=False),
+                Column("intent", String, nullable=False),     # the apply_intent receipt id
+                Column("done", String),                       # the apply_done receipt id (null = in flight)
+                Column("undo_intent", String),
+                Column("undo_done", String),
+                Column("prior", Text, nullable=False))        # JSON: exactly what undo restores
+
+
+def default_url() -> str:
+    return os.environ.get("LPA_DB", "sqlite:///lpa.db")
+
+
+def connect(url: str | None = None) -> Engine:
+    url = url or default_url()
+    eng = create_engine(url, future=True)
+    if url.startswith("sqlite"):
+        @event.listens_for(eng, "connect")
+        def _pragmas(dbapi_conn, _rec):  # noqa: ANN001
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=FULL")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+    meta.create_all(eng)
+    return eng
+
+
+@contextmanager
+def tx(eng: Engine) -> Iterator[Connection]:
+    with eng.begin() as c:
+        yield c
+
+
+# ---- small typed helpers shared by the parts -------------------------------------------------------------------
+
+def put_users(c: Connection, rows: Iterable[User]) -> None:
+    rows = [dict(id=u.id, kind=u.kind, department=u.department, active=u.active, manager=u.manager) for u in rows]
+    if rows:
+        c.execute(insert(users), rows)
+
+
+def put_grants(c: Connection, rows: Iterable[Grant]) -> None:
+    rows = [dict(id=g.id, user=g.user, app=g.app, permset=g.permset, privilege=g.privilege, via=g.via, grp=g.group,
+                 granted_on=g.granted_on, present=True) for g in rows]
+    if rows:
+        c.execute(insert(grants), rows)
+
+
+def put_usage(c: Connection, rows: Iterable[tuple[str, str, date]]) -> None:
+    rows = [dict(user=u, app=a, day=d) for u, a, d in rows]
+    if rows:
+        c.execute(insert(usage), rows)
+
+
+def put_template(c: Connection, t: Template) -> None:
+    c.execute(templates.delete().where(templates.c.permset == t.permset))
+    c.execute(insert(templates), [dict(permset=t.permset, approver=t.approver, auto=t.auto, threshold=t.threshold,
+                                       ceiling=t.ceiling, daily_cap=t.daily_cap)])
+
+
+def get_template(c: Connection, permset: str) -> Template | None:
+    r = c.execute(select(templates).where(templates.c.permset == permset)).mappings().first()
+    return Template(**dict(r)) if r else None
+
+
+def all_templates(c: Connection) -> list[Template]:
+    return [Template(**dict(r)) for r in c.execute(select(templates).order_by(templates.c.permset)).mappings()]
+
+
+def row_to_grant(r: Any) -> Grant:
+    return Grant(id=r["id"], user=r["user"], app=r["app"], permset=r["permset"], privilege=r["privilege"],
+                 via=r["via"], group=r["grp"], granted_on=r["granted_on"])
+
+
+def get_grant(c: Connection, gid: str) -> Grant | None:
+    r = c.execute(select(grants).where(grants.c.id == gid)).mappings().first()
+    return row_to_grant(r) if r else None
+
+
+def put_proposal(c: Connection, p: Proposal, receipt_id: str | None) -> None:
+    c.execute(proposals.delete().where(proposals.c.grant_id == p.grant_id))
+    c.execute(insert(proposals), [dict(grant_id=p.grant_id, reason=p.reason,
+                                       evidence=json.dumps(p.evidence, sort_keys=True), receipt=receipt_id)])
+
+
+def all_proposals(c: Connection) -> list[Proposal]:
+    return [Proposal(r["grant_id"], r["reason"], json.loads(r["evidence"]))
+            for r in c.execute(select(proposals).order_by(proposals.c.grant_id)).mappings()]
+
+
+def history_span(c: Connection) -> tuple[date | None, date | None]:
+    r = c.execute(text("SELECT MIN(day), MAX(day) FROM usage")).first()
+    lo, hi = r if r else (None, None)
+    if isinstance(lo, str):
+        lo, hi = date.fromisoformat(lo), date.fromisoformat(hi)
+    return lo, hi

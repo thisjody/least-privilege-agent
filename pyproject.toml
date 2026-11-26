@@ -1,0 +1,36 @@
+[project]
+name = "least-privilege-agent"
+version = "0.1.0"
+description = "An agent proposes taking away access nobody uses; classes are replayed against history, trusted ones apply, the rest go to the owner. Every call and change is a signed receipt with undo."
+requires-python = ">=3.11"
+dependencies = [
+  "cryptography>=42",
+  "sqlalchemy>=2.0",
+  "starlette>=0.37",
+  "uvicorn>=0.29",
+  "jinja2>=3.1",
+  "python-multipart>=0.0.9",
+  "httpx>=0.27",
+  "requests>=2.31",
+  "click>=8.1",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+agent = ["claude-agent-sdk>=0.1", "arcade-mcp-server>=1.0"]
+dev = ["pytest>=8", "hypothesis>=6.100", "pytest-timeout>=2.3"]
+
+[project.scripts]
+lpa = "lpa.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lpa"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
+markers = ["live: needs a real Okta / OpenFGA / Arcade (skipped unless the env says so)"]
