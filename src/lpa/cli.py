@@ -64,6 +64,33 @@ def import_cloudtrail(db, raw_dir):
     click.echo(json.dumps(cloudtrail.import_into(eng, raw_dir)))
 
 
+def policy_tuples(eng, *, user: str, agent: str = "lpa-agent", withhold: tuple[str, ...] = ()) -> list[str]:
+    """The demo policy: USER lets the agent use every tool, both can read every app, except that the agent's own
+    permission set leaves out the apps in WITHHOLD (so a call there is refused, and that refusal is on the record)."""
+    from sqlalchemy import select
+    from lpa.agent.tools import TOOLS
+    with eng.connect() as c:
+        apps = sorted(set(c.execute(select(store.grants.c.app)).scalars()))
+    rows = [f"user:{user} can_call tool:{t}" for t in TOOLS] + [f"agent:{agent} can_call tool:{t}" for t in TOOLS]
+    rows += [f"user:{user} reader app:{a}" for a in apps]
+    rows += [f"agent:{agent} reader app:{a}" for a in apps if a not in withhold]
+    return rows
+
+
+@main.command("policy-init")
+@db_opt
+@click.argument("out", type=click.Path(dir_okay=False))
+@click.option("--user", default="admin", show_default=True, help="The person the agent acts for.")
+@click.option("--withhold", multiple=True, help="An app left out of the agent's own permission set.")
+def policy_init(db, out, user, withhold):
+    """Write a policy tuples file (for LPA_TUPLES, or to load into OpenFGA) for the current org."""
+    eng, _ = _ctx(db)
+    rows = policy_tuples(eng, user=user, withhold=tuple(withhold))
+    with open(out, "w") as f:
+        f.write("\n".join(rows) + "\n")
+    click.echo(f"wrote {len(rows)} tuples to {out}")
+
+
 @main.command()
 @db_opt
 @today_opt
