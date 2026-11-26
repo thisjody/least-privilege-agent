@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Access review{% endblock %} · Least privilege</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="/cards">Least privilege</a>
+    {% if user %}
+    <nav aria-label="Main">
+      {% for href, label, key in [("/cards", "Cards", "cards"), ("/applied", "Applied", "applied"), ("/templates", "Templates", "templates"), ("/record", "Record", "record")] %}
+      <a href="{{ href }}"{% if page == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+    <div class="meta">
+      <span class="history" title="Days of usage history the replay can see">History: {{ history_days }} days</span>
+      {% if user %}<span class="who">{{ user }}</span>{% endif %}
+      {% if user and can_sign_out %}
+      <form method="post" action="/logout" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="link">Sign out</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  {% if flash %}<p class="flash {{ flash.kind }}" role="status">{{ flash.text }}</p>{% endif %}
+  {% block main %}{% endblock %}
+</main>
+</body>
+</html>

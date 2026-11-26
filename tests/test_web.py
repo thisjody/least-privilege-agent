@@ -1,0 +1,277 @@
+"""The dashboard: pages, ordering, the exact evidence an approval binds to, who may act, CSRF, template edits."""
+import base64
+import json
+import re
+import sys
+import types
+from datetime import date, timedelta
+
+import pytest
+from sqlalchemy import insert, select, update
+from starlette.testclient import TestClient
+
+from lpa import receipts, store
+from lpa.models import Grant, Proposal, Template, User
+from lpa.receipts import Chain, Signer
+
+TODAY = date(2026, 11, 26)
+PAGES = ["/cards", "/applied", "/templates", "/record"]
+# id, severity, k, n, route, approver of the permission set
+CLASSES = [
+    ("slack|member|unused", "LOW", 0, 340, "card", "alice"),
+    ("github|admin|unused", "HIGH", 2, 40, "card", "alice"),
+    ("jira|write|inactive_user", "MED", 1, 50, "card", "alice"),
+    ("aws|billing|contractor_ended", "MED", 0, 12, "card", "bob"),
+    ("zoom|basic|unused", "LOW", 0, 500, "auto", "alice"),
+]
+RISKIEST_FIRST = ["github", "jira", "aws", "slack"]   # HIGH, then MED by break rate, then LOW
+PER_CLASS = 12                                         # more than the sample, so "show all" matters
+
+
+def _seed(eng, chain):
+    with store.tx(eng) as c:
+        store.put_users(c, [User(f"u{i}", "contractor" if i % 4 == 0 else "employee", "eng") for i in range(PER_CLASS)])
+        store.put_usage(c, [("u1", "slack", TODAY - timedelta(days=d)) for d in range(365)])
+        for cid, sev, k, n, route, approver in CLASSES:
+            app, permset, reason = cid.split("|")
+            ids = [f"{app}-{i:02d}" for i in range(PER_CLASS)]
+            store.put_grants(c, [Grant(g, f"u{i}", app, permset, "admin" if sev == "HIGH" else "read")
+                                 for i, g in enumerate(ids)])
+            for g in ids:
+                store.put_proposal(c, Proposal(g, reason, {"last_used": None, "window_days": 90, "days_seen": 365,
+                                                           "user_kind": "employee"}), None)
+            store.put_template(c, Template(permset, approver, auto=route == "auto", threshold=0.0))
+            c.execute(insert(store.classes), [dict(
+                id=cid, severity=sev, grant_ids=json.dumps(ids), replay_k=k, replay_n=n, days_seen=365, route=route,
+                why=f"{'Goes automatically' if route == 'auto' else 'Needs an approver'}: test class.",
+                state="pending", evidence_hash=f"hash-{app}-v1")])
+            if route == "auto":
+                c.execute(insert(store.changes), [dict(grant_id=g, class_id=cid, intent=f"i-{g}", done=f"d-{g}",
+                                                       prior="{}") for g in ids[:3]])
+    chain.append("decide", actor={"user": "system", "agent": "lpa"}, subject="slack|member|unused", data={})
+
+
+@pytest.fixture
+def world(tmp_path):
+    eng = store.connect(f"sqlite:///{tmp_path}/w.db")
+    chain = Chain(eng, Signer.generate())
+    _seed(eng, chain)
+    return eng, chain
+
+
+@pytest.fixture
+def fake_apply(monkeypatch):
+    """Stands in for part A's lpa.apply with the exact DESIGN signatures. Like the real one, approve only takes
+    effect when the evidence hash matches the class row's current hash."""
+    mod = types.ModuleType("lpa.apply")
+    mod.calls = []
+
+    def approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()):
+        mod.calls.append(("approve", dict(class_id=class_id, approver=approver, evidence_hash=evidence_hash,
+                                          answer=answer, except_ids=except_ids)))
+        with store.tx(eng) as c:
+            c.execute(update(store.classes).where(store.classes.c.id == class_id,
+                                                  store.classes.c.evidence_hash == evidence_hash).values(state=answer))
+        return {"class_id": class_id}
+
+    def undo(eng, chain, adapter, *, class_id, by):
+        mod.calls.append(("undo", dict(class_id=class_id, by=by)))
+        with store.tx(eng) as c:
+            c.execute(update(store.changes).where(store.changes.c.class_id == class_id).values(undo_done="u"))
+        return {"class_id": class_id}
+
+    mod.approve, mod.undo = approve, undo
+    monkeypatch.setitem(sys.modules, "lpa.apply", mod)
+    return mod
+
+
+@pytest.fixture
+def as_user(world, monkeypatch):
+    def make(user):
+        from lpa.web.app import create_app
+        monkeypatch.setenv("LPA_DEV_USER", user)
+        for v in ("OKTA_ORG_URL", "LPA_SESSION_SECRET"):
+            monkeypatch.delenv(v, raising=False)
+        eng, chain = world
+        return TestClient(create_app(eng, chain, adapter=object(), today=TODAY))
+    return make
+
+
+def csrf_of(html):
+    return re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+
+
+def session_csrf(client):
+    """The CSRF token from the signed session cookie (for a person whose pages carry no form)."""
+    payload = client.cookies["lpa_session"].split(".")[0]
+    return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["csrf"]
+
+
+def card_html(html, app):
+    """The <article> for one card."""
+    for part in html.split("<article")[1:]:
+        if re.search(rf"<h2>{app} ", part):
+            return part.split("</article>")[0]
+    raise AssertionError(f"no card for {app}")
+
+
+def class_row(eng, cid):
+    with eng.connect() as c:
+        return c.execute(select(store.classes).where(store.classes.c.id == cid)).mappings().first()
+
+
+def test_every_page_renders(as_user, fake_apply):
+    cl = as_user("alice")
+    for p in PAGES:
+        r = cl.get(p)
+        assert r.status_code == 200, p
+        assert "<h1>" in r.text and "Traceback" not in r.text
+        assert r.headers["x-frame-options"] == "DENY"
+    cards = cl.get("/cards").text
+    assert "Remove member access to slack from 12 accounts that haven&#39;t used it in 90 days." in cards
+    assert "0 of 340 would have broken in the last year." in cards
+    assert "2 of 40 would have broken in the last year (5%)." in cards
+    assert "zoom" not in cards                          # auto classes never become cards
+    assert "zoom" in cl.get("/applied").text
+    assert "all 1 records are signed and in order" in cl.get("/record").text
+    assert cl.get("/", follow_redirects=False).headers["location"] == "/cards"
+
+
+def test_header_shows_history_days(as_user, fake_apply):
+    cl = as_user("alice")
+    for p in PAGES:
+        assert "History: 365 days" in cl.get(p).text, p
+
+
+def test_cards_riskiest_first(as_user, fake_apply):
+    html = as_user("alice").get("/cards").text
+    order = re.findall(r"<h2>(\w+) <span", html)
+    assert order == RISKIEST_FIRST
+
+
+def test_sample_then_show_all(as_user, fake_apply):
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "github")
+    assert card.count('name="keep"') == 8 and "Show all" in card
+    card = card_html(cl.get("/cards", params={"all": "github|admin|unused"}).text, "github")
+    assert card.count('name="keep"') == PER_CLASS and "Show all" not in card
+
+
+def test_approve_posts_the_exact_evidence_hash(world, as_user, fake_apply):
+    eng, _ = world
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "github")
+    shown_hash = re.search(r'name="evidence_hash" value="([^"]+)"', card).group(1)
+    assert shown_hash == class_row(eng, "github|admin|unused")["evidence_hash"]
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "github|admin|unused",
+                                       "evidence_hash": shown_hash, "answer": "approved"})
+    assert r.status_code == 200 and "Approved." in r.text
+    assert fake_apply.calls == [("approve", dict(class_id="github|admin|unused", approver="alice",
+                                                 evidence_hash="hash-github-v1", answer="approved", except_ids=()))]
+    assert "<h2>github " not in r.text                  # answered, so no longer waiting
+
+
+def test_stale_card_is_reported_not_done(world, as_user, fake_apply):
+    eng, _ = world
+    cl = as_user("alice")
+    page = cl.get("/cards").text
+    with store.tx(eng) as c:                             # the evidence changed after the page was shown
+        c.execute(update(store.classes).where(store.classes.c.id == "slack|member|unused").values(evidence_hash="v2"))
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(page), "class_id": "slack|member|unused",
+                                       "evidence_hash": "hash-slack-v1", "answer": "approved"})
+    assert fake_apply.calls[0][1]["evidence_hash"] == "hash-slack-v1"
+    assert "Not done" in r.text and class_row(eng, "slack|member|unused")["state"] == "pending"
+
+
+def test_approve_except_passes_the_unchecked_ids(as_user, fake_apply):
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "jira")
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    assert len(shown) == 8
+    unchecked = [shown[2], shown[5]]
+    keep = [g for g in shown if g not in unchecked]
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved_except",
+                                       "shown": shown + ["github-00"], "keep": keep})   # a foreign id is ignored
+    kind, call = fake_apply.calls[0]
+    assert kind == "approve" and call["answer"] == "approved_except"
+    assert call["except_ids"] == tuple(unchecked)
+    assert "keeping 2 accounts" in r.text
+
+
+def test_non_approver_cannot_act(world, as_user, fake_apply):
+    eng, chain = world
+    alice = as_user("alice")
+    page = alice.get("/cards").text
+    aws = card_html(page, "aws")                         # bob's card: alice sees it read-only
+    assert "Only bob can answer this card." in aws and 'name="answer"' not in aws
+    r = alice.post("/cards/answer", data={"csrf": csrf_of(page), "class_id": "aws|billing|contractor_ended",
+                                          "evidence_hash": "hash-aws-v1", "answer": "approved"})
+    assert r.status_code == 403
+
+    mallory = as_user("mallory")
+    page = mallory.get("/cards").text
+    assert 'name="answer"' not in page and 'name="keep"' not in page
+    token = session_csrf(mallory)                        # mallory's own valid token
+    assert mallory.post("/cards/answer", data={"csrf": token, "class_id": "github|admin|unused",
+                                               "evidence_hash": "hash-github-v1", "answer": "approved"}).status_code == 403
+    assert "Undo</button>" not in mallory.get("/applied").text
+    assert mallory.post("/applied/undo", data={"csrf": token, "class_id": "zoom|basic|unused"}).status_code == 403
+    assert 'action="/templates/save"' not in mallory.get("/templates").text
+    before = chain.count()
+    r = mallory.post("/templates/save", data={"csrf": token, "permset": "admin", "approver": "mallory",
+                                              "auto": "on", "threshold": "100", "ceiling": "MED", "daily_cap": "9"})
+    assert r.status_code == 403 and chain.count() == before
+    with eng.connect() as c:
+        assert store.get_template(c, "admin").approver == "alice"
+    assert fake_apply.calls == []
+
+
+@pytest.mark.parametrize("token", [None, "", "wrong-token"])
+def test_post_without_the_right_csrf_token_is_refused(as_user, fake_apply, world, token):
+    eng, chain = world
+    cl = as_user("alice")
+    cl.get("/cards")                                     # the session has a token; the form doesn't carry it
+    extra = {} if token is None else {"csrf": token}
+    before = chain.count()
+    posts = [("/cards/answer", {"class_id": "github|admin|unused", "evidence_hash": "hash-github-v1",
+                                "answer": "approved"}),
+             ("/applied/undo", {"class_id": "zoom|basic|unused"}),
+             ("/templates/save", {"permset": "admin", "approver": "alice", "threshold": "1", "ceiling": "LOW",
+                                  "daily_cap": "5"})]
+    for path, data in posts:
+        assert cl.post(path, data={**data, **extra}).status_code == 403, path
+    assert fake_apply.calls == [] and chain.count() == before
+
+
+def test_undo_calls_apply_with_the_signed_in_person(as_user, fake_apply):
+    cl = as_user("alice")
+    page = cl.get("/applied").text
+    r = cl.post("/applied/undo", data={"csrf": csrf_of(page), "class_id": "zoom|basic|unused"})
+    assert fake_apply.calls == [("undo", dict(class_id="zoom|basic|unused", by="alice"))]
+    assert "Undone. Access is restored." in r.text
+
+
+def test_template_edit_writes_a_signed_record_with_before_and_after(world, as_user, fake_apply):
+    eng, chain = world
+    cl = as_user("alice")
+    page = cl.get("/templates").text
+    r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "carol",
+                                         "auto": "on", "threshold": "2.5", "ceiling": "MED", "daily_cap": "40"})
+    assert r.status_code == 200 and "Saved admin" in r.text
+    with eng.connect() as c:
+        t = store.get_template(c, "admin")
+    assert t == Template("admin", "carol", auto=True, threshold=0.025, ceiling="MED", daily_cap=40)
+    last = chain.all()[-1]["body"]
+    assert last["kind"] == "template_edit" and last["subject"] == "admin"
+    assert last["actor"] == {"user": "alice", "agent": "dashboard"}
+    assert last["data"]["before"] == {"permset": "admin", "approver": "alice", "auto": False, "threshold": 0.0,
+                                      "ceiling": "LOW", "daily_cap": 500}
+    assert last["data"]["after"] == {"permset": "admin", "approver": "carol", "auto": True, "threshold": 0.025,
+                                     "ceiling": "MED", "daily_cap": 40}
+    assert receipts.verify(chain.all(), chain.signer.public_key) == []
+
+    before = chain.count()                               # a bad value saves nothing and records nothing
+    bad = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "write", "approver": "alice",
+                                           "threshold": "250", "ceiling": "LOW", "daily_cap": "5"})
+    assert "Not saved" in bad.text and chain.count() == before
