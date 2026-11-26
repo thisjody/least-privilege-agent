@@ -108,6 +108,7 @@ def test_pre_allows_and_records_once(env):
     pre_req(user="", agent={"id": "agt_1", "issuer": "https://idp", "identifier_value": "bot"}),  # headless agent
     pre_req(inputs={"app": 7}),                              # not an app name
     pre_req(tool="ApplyCut"),
+    pre_req(inputs={}),                                      # names no app
 ])
 def test_pre_denies(env, req):
     _, chain, c = env
@@ -171,6 +172,18 @@ def test_post_seals_only_an_allowed_call(env):
     assert [s["data"]["allowed"] for s in seals] == [False, False, False, True]
     assert c.post("/post", json=post_req(), headers=AUTH).json() == {"code": "OK"}  # a retry: same seal, no new one
     assert len([b for b in calls(chain) if b["data"]["phase"] == "post"]) == 4
+    forged = {**post_req(), "output": {"permsets": ["something else"]}}
+    assert c.post("/post", json=forged, headers=AUTH).json()["code"] == "CHECK_FAILED"
+
+
+def test_retry_allowed_on_record_but_now_revoked_is_denied(tmp_path):
+    eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    chain = Chain(eng, Signer.generate())
+    ok = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES), token=TOKEN))
+    assert ok.post("/pre", json=pre_req(), headers=AUTH).json()["code"] == "OK"
+    revoked = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES[2:]), token=TOKEN))
+    assert revoked.post("/pre", json=pre_req(), headers=AUTH).json()["code"] == "CHECK_FAILED"
+    assert [b["data"]["allowed"] for b in calls(chain)] == [True, False]
 
 
 def test_access_filters_and_validates(env):

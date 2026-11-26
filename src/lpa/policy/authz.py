@@ -18,7 +18,7 @@ import httpx
 MODEL_PATH = Path(__file__).with_name("model.fga")
 
 # Ids we will ask about. No ':', '#', '*' or spaces, so a name can never turn into a userset, a wildcard or another type.
-_ID = re.compile(r"^[A-Za-z0-9_.@/-]{1,128}$")
+_ID = re.compile(r"[A-Za-z0-9_.@/-]{1,128}")
 
 # (subject type, relation, object type) that model.fga allows. LocalAuthorizer refuses any other tuple, as OpenFGA's
 # write does.
@@ -41,9 +41,9 @@ class Authorizer(Protocol):
 def _questions(user: object, agent: object, tool: object, resource: object) -> list[Tuple3] | str:
     """Every check the call needs, or the reason it can't be asked about at all."""
     for label, v in (("person", user), ("agent", agent), ("tool", tool)):
-        if not isinstance(v, str) or not _ID.match(v):
+        if not isinstance(v, str) or not _ID.fullmatch(v):
             return f"no valid {label} was named"
-    if resource is not None and (not isinstance(resource, str) or not _ID.match(resource)):
+    if resource is not None and (not isinstance(resource, str) or not _ID.fullmatch(resource)):
         return "the app name is not valid"
     q = [(f"user:{user}", "can_call", f"tool:{tool}"), (f"agent:{agent}", "can_call", f"tool:{tool}")]
     if resource is not None:
@@ -71,7 +71,7 @@ class LocalAuthorizer:
         for u, r, o in tuples:
             ut, _, uid = u.partition(":")
             ot, _, oid = o.partition(":")
-            if (ut, r, ot) not in SHAPES or not _ID.match(uid) or not _ID.match(oid):
+            if (ut, r, ot) not in SHAPES or not _ID.fullmatch(uid) or not _ID.fullmatch(oid):
                 raise ValueError(f"the policy model does not allow the tuple {u} {r} {o}")
             self._t.add((u, r, o))
 
@@ -99,11 +99,12 @@ class OpenFGAAuthorizer:
                  client: httpx.Client | None = None):
         self._url = f"{url.rstrip('/')}/stores/{store_id}/check"
         self._model = model_id
-        self._http = client or httpx.Client(timeout=timeout)
+        self._http = client or httpx.Client(timeout=timeout, trust_env=False)   # no proxy from the environment
 
     def _ask(self, u: str, r: str, o: str) -> bool:
         resp = self._http.post(self._url, json={"tuple_key": {"user": u, "relation": r, "object": o},
-                                                "authorization_model_id": self._model})
+                                                "authorization_model_id": self._model,
+                                                "consistency": "HIGHER_CONSISTENCY"})   # a revoke counts at once
         resp.raise_for_status()
         allowed = resp.json().get("allowed")
         if not isinstance(allowed, bool):

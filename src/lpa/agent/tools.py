@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 
 from lpa import rules, store
 from lpa.gateway.core import AGENT, gate_call
@@ -64,8 +65,9 @@ def list_groups(ctx: Ctx, *, app: str) -> dict[str, Any]:
         rows = c.execute(select(g.c.permset, p.c.reason, func.count()).join(g, g.c.id == p.c.grant_id)
                          .where(g.c.app == app).group_by(g.c.permset, p.c.reason)
                          .order_by(g.c.permset, p.c.reason)).all()
+        ids = [ClassKey(app, permset, reason).id() for permset, reason, _ in rows]
         decided = {r.id: r for r in c.execute(select(k.c.id, k.c.route, k.c.state, k.c.severity)
-                                              .where(k.c.id.like(f"{app}|%")))}
+                                              .where(k.c.id.in_(ids)))} if ids else {}
     out = []
     for permset, reason, n in rows:
         d = decided.get(ClassKey(app, permset, reason).id())
@@ -89,7 +91,17 @@ def propose_cut(ctx: Ctx, *, app: str, permset: str, reason: str) -> dict[str, A
         raise ValueError("app, permset and reason must all be named")
     if reason not in REASONS:
         raise ValueError(f"reason must be one of {', '.join(REASONS)}")
-    key = ClassKey(app, permset, reason)
+    for attempt in range(5):
+        try:
+            return _propose(ctx, ClassKey(app, permset, reason))
+        except IntegrityError:   # another writer took the next receipt slot; redo the whole transaction
+            if attempt == 4:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _propose(ctx: Ctx, key: ClassKey) -> dict[str, Any]:
+    app, permset, reason = key.app, key.permset, key.reason
     g = store.grants
     with store.tx(ctx.eng) as c:
         mine = set(c.execute(select(g.c.id).where(g.c.app == app, g.c.permset == permset)).scalars())
@@ -116,8 +128,8 @@ TOOLS = tuple(_IMPL)
 
 def call(ctx: Ctx, tool: str, **args: Any) -> dict[str, Any]:
     """Run one tool for ctx.user: the gate first (policy + receipt), then the tool only if it allowed the call."""
-    d = gate_call(ctx.authz, ctx.chain, user=ctx.user, agent=ctx.agent, tool=tool, resource=args.get("app"),
-                  args=args)
+    d = gate_call(ctx.authz, ctx.chain, user=ctx.user, agent=ctx.agent, tool=tool, resource=args.get("app") or "",
+                  args=args)   # every tool works on one app; naming none is a deny
     if not d.allowed:
         return {"denied": d.reason}
     fn = _IMPL.get(tool)

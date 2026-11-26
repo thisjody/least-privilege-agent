@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from lpa import rules, store
 from lpa.agent import tools
@@ -93,3 +94,17 @@ def test_runner_imports_and_builds_its_tools():
     pytest.importorskip("claude_agent_sdk")
     from lpa.agent import run
     assert run.run.__kwdefaults__["prompt"] and set(run._SCHEMAS) == set(tools.TOOLS)
+
+
+def test_propose_cut_retries_a_lost_receipt_slot(ctx):
+    real, lost = ctx.chain.append, []
+
+    def append(*a, **kw):
+        if kw.get("conn") is not None and not lost:
+            lost.append(1)
+            raise IntegrityError("insert", {}, Exception("seq taken"))
+        return real(*a, **kw)
+
+    ctx.chain.append = append
+    r = tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="contractor_ended")
+    assert lost and r["grants"] == 1 and kinds(ctx) == ["call", "propose"]

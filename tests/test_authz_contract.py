@@ -55,6 +55,7 @@ CASES = [
     ("*", "lpa-agent", "list_grants", None, False),             # no wildcard
     ("alice#member", "lpa-agent", "list_grants", None, False),  # no userset injection
     ("alice", "lpa-agent", "list_grants", "crm extra", False),
+    ("alice\n", "lpa-agent", "list_grants", None, False),          # a trailing newline is not alice
 ]
 
 BAD_TUPLES = [("user:alice", "reader", "tool:list_grants"), ("app:crm", "can_call", "tool:x"),
@@ -168,6 +169,20 @@ def test_both_refuse_tuples_the_model_does_not_allow(real, bad):
     w = httpx.post(f"{url}/stores/{store_id}/write", timeout=10,
                    json={"writes": {"tuple_keys": [_key(bad)]}, "authorization_model_id": model_id})
     assert w.status_code == 400
+
+
+def test_revoke_counts_at_once(real):
+    url, store_id, model_id = real
+    t = ("user:dave", "can_call", "tool:list_grants")
+    a = OpenFGAAuthorizer(url, store_id, model_id)
+    for body in ({"writes": {"tuple_keys": [_key(t), _key(("agent:lpa-agent2", "can_call", "tool:list_grants"))]}},
+                 None, {"deletes": {"tuple_keys": [_key(t)]}}):
+        if body is None:
+            assert a.check("dave", "lpa-agent2", "list_grants", None).allowed is True
+            continue
+        httpx.post(f"{url}/stores/{store_id}/write", json={**body, "authorization_model_id": model_id},
+                   timeout=10).raise_for_status()
+    assert a.check("dave", "lpa-agent2", "list_grants", None).allowed is False
 
 
 def test_openfga_fails_closed(real):

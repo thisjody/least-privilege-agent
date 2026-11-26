@@ -32,7 +32,10 @@ ALL = sorted({(f"{k}:{s}", "can_call", f"tool:{t}") for k, ss in (("user", USERS
                 for s in ss for a in APPS})
 
 
-def oracle(tuples: set, user: str, agent: str, tool: str, app: str | None) -> bool:
+def oracle(tuples: set, user: str, agent: str, tool: str, app: str | None, *, call: bool = True) -> bool:
+    """call=True: a tool call, which must name an app. call=False: tools/list visibility, tool level only."""
+    if call and not app:
+        return False
     has = lambda u, r, o: (u, r, o) in tuples  # noqa: E731
     ok = has(f"user:{user}", "can_call", f"tool:{tool}") and has(f"agent:{agent}", "can_call", f"tool:{tool}")
     if app is not None:
@@ -133,7 +136,7 @@ def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monk
 def test_tools_list_never_shows_a_disallowed_tool(tuples, user, mode):
     authz = make_authz(mode, tuples)
     healthy = mode in ("local", "http")
-    want = [t for t in TOOLS if healthy and user and oracle(tuples, user, core.AGENT, t, None)]
+    want = [t for t in TOOLS if healthy and user and oracle(tuples, user, core.AGENT, t, None, call=False)]
     assert core.filter_tools(authz, user, core.AGENT, TOOLS) == want
     with tempfile.TemporaryDirectory() as d:
         eng = store.connect(f"sqlite:///{d}/x.db")

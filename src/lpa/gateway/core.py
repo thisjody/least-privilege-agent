@@ -38,8 +38,9 @@ def gate_call(authz: Authorizer, chain: Chain, *, user: str, agent: str, tool: s
               args: dict[str, Any], call_id: str | None = None) -> Decision:
     """Allow or deny one call, with exactly one ``call`` receipt for it.
 
-    ``call_id`` (Arcade's execution id) makes a retried request return the decision already on record instead of
-    writing a second receipt. The same id on a different call is denied and recorded on its own.
+    ``call_id`` (Arcade's execution id) makes a retried request reuse its receipt: allowed again only if both the
+    record and the policy now say yes; a deny on record stays a deny. A retry the policy now refuses, or the same id
+    on a different call, is denied and recorded on its own.
     """
     d = _ask(authz, user, agent, tool, resource)
     actor = {"user": str(user), "agent": str(agent)}
@@ -54,12 +55,14 @@ def gate_call(authz: Authorizer, chain: Chain, *, user: str, agent: str, tool: s
         return d
     same = (b["actor"] == actor and b["subject"] == str(tool) and b["data"].get("phase") == "pre"
             and b["data"].get("resource") == resource and b["data"].get("args") == args)
-    if same:  # a retry of the same request: the decision on record stands
-        return Decision(b["data"].get("allowed") is True, str(b["data"].get("reason")))
-    deny = Decision(False, "this call id was already used for a different call, so it is denied")
+    if same and b["data"].get("allowed") is True and d.allowed:
+        return d   # a retry of an allowed request that the policy still allows: no second receipt
+    if same and b["data"].get("allowed") is not True:
+        return Decision(False, str(b["data"].get("reason")))   # a denied call stays denied for its id
+    deny = d if same else Decision(False, "this call id was already used for a different call, so it is denied")
     try:
         chain.append("call", actor=actor, subject=str(tool),
-                     data={**data, "allowed": False, "reason": deny.reason, "reused_id": call_id})
+                     data={**data, "allowed": False, "reason": deny.reason, "retry_of": call_id})
     except Exception:  # noqa: BLE001
         pass
     return deny
@@ -82,6 +85,8 @@ def seal_call(chain: Chain, *, call_id: str, user: str, agent: str, tool: str, s
                                "output_sha256": out, "allowed": d.allowed, "reason": d.reason})
     except Exception as e:  # noqa: BLE001
         return Decision(False, f"the result could not be recorded ({type(e).__name__}), so it is withheld")
+    if r["body"]["data"].get("output_sha256") != out:   # a replay of the id with a different result
+        return Decision(False, "a different result was already sealed for this call, so this one is withheld")
     return Decision(r["body"]["data"].get("allowed") is True, str(r["body"]["data"].get("reason")))
 
 

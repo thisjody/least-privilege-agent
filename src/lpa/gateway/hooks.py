@@ -6,7 +6,7 @@
 - ``GET /health``.
 
 Every POST needs ``Authorization: Bearer $LPA_HOOK_TOKEN`` (compared in constant time; no token set means every
-request is refused). Any error in /pre or /post answers ``CHECK_FAILED``; any error in /access answers 500, which a
+request is refused). Every lpa tool works on one app, so a call that names no app is denied. Any error in /pre or /post answers ``CHECK_FAILED``; any error in /access answers 500, which a
 fail-closed hook treats as a block. Only tools in the ``lpa`` toolkit can ever be allowed.
 """
 from __future__ import annotations
@@ -82,7 +82,7 @@ def create_app(eng: Engine, chain: Chain, authz: Authorizer | None = None, *, to
             raise ValueError("inputs must be an object and execution_id text")
         name, ours = _tool_id(tool)
         d = gate_call(authz if ours else _Refuse("that tool is not in the lpa toolkit"), chain, user=_user(ctx),
-                      agent=AGENT, tool=name, resource=inputs.get("app"), args=inputs, call_id=f"arcade:{exec_id}")
+                      agent=AGENT, tool=name, resource=inputs.get("app") or "", args=inputs, call_id=f"arcade:{exec_id}")
         return {"code": "OK"} if d.allowed else {"code": "CHECK_FAILED", "error_message": d.reason}
 
     def post(p: dict[str, Any]) -> dict[str, Any]:

@@ -40,13 +40,15 @@ async def _run(ctx: Ctx, prompt: str) -> str:
         @tool(name, (getattr(lpa_tools, name).__doc__ or name).split("\n")[0], _SCHEMAS[name])
         async def t(args: dict[str, Any]) -> dict[str, Any]:
             out = await anyio.to_thread.run_sync(lambda: call(ctx, name, **args))
-            return {"content": [{"type": "text", "text": json.dumps(out, default=str)}], "is_error": "denied" in out}
+            return {"content": [{"type": "text", "text": json.dumps(out, default=str)}], "is_error": "denied" in out or "error" in out}
         return t
 
     server = create_sdk_mcp_server("lpa", tools=[wrap(n) for n in TOOLS])
     opts = ClaudeAgentOptions(model=os.environ.get("LPA_MODEL", "claude-sonnet-5-5"),
                               system_prompt=SYSTEM.format(user=ctx.user), mcp_servers={"lpa": server},
-                              tools=[], allowed_tools=[f"mcp__lpa__{n}" for n in TOOLS], max_turns=60)
+                              tools=[], allowed_tools=[f"mcp__lpa__{n}" for n in TOOLS], max_turns=60,
+                              # no built-in tools, no settings, hooks or MCP servers from disk: only the four lpa tools
+                              setting_sources=[], strict_mcp_config=True)
     result = ""
     async for msg in query(prompt=prompt, options=opts):
         if isinstance(msg, ResultMessage):
