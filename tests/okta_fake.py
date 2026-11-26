@@ -192,6 +192,8 @@ class OktaFake(BaseAdapter):
         return self._page(req, rl, q, items)
 
     def _h_get_app_user(self, req, rl, q, body, app, uid):
+        if app not in self.app_users:
+            return self._err(req, 404, "E0000007", f"{app} (App)", rl)
         a = self.app_users.get(app, {}).get(uid)
         if a is None:
             return self._err(req, 404, "E0000007", f"{uid} (AppUser)", rl)

@@ -6,7 +6,8 @@ Per grant (DESIGN, Part A):
   2. ``adapter.remove``;
   3. in ONE transaction write ``apply_done`` (idem ``done:{intent}``), set ``changes.done`` and ``grants.present``.
 Undo mirrors it (idems ``undo:{apply_done}`` and ``undone:{undo_intent}``). A crash anywhere leaves at most an
-intent without its done receipt; ``reconcile`` asks the adapter and finishes it. The prior is the one read before
+intent without its done receipt; ``reconcile`` asks the adapter and finishes it. Any exception from an adapter
+(other than a simulated ``Crash``) is treated as "outcome unknown", so one bad grant never stops the rest. The prior is the one read before
 the change, so a lost response never costs undo what it needs.
 
 Authority (I1) lives in one place, ``_authority``: an auto class must still clear its template now, and a card
@@ -23,7 +24,7 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 
 from lpa import store
-from lpa.adapters.base import Adapter, AdapterError
+from lpa.adapters.base import Adapter
 from lpa.models import SEVERITY_ORDER, ClassKey, Template
 from lpa.receipts import Chain
 
@@ -100,7 +101,7 @@ def _apply_one(eng: Engine, chain: Chain, adapter: Adapter, cid: str, gid: str, 
         return "skipped"
     try:
         prior = adapter.snapshot(grant)
-    except AdapterError:
+    except Exception:   # any adapter failure: the outcome is unknown, ask again later
         return "error"
     with store.tx(eng) as c:
         auth = _authority(c, cid)
@@ -108,8 +109,7 @@ def _apply_one(eng: Engine, chain: Chain, adapter: Adapter, cid: str, gid: str, 
             return "skipped"
         if not prior.get("present"):
             chain.append("denied", actor=actor, subject=gid, idem=f"gone:{cid}:{gid}", conn=c,
-                         data={"class_id": cid, "reason": "already removed outside this system; nothing to do"})
-            c.execute(update(store.grants).where(G.id == gid).values(present=False))
+                         data={"class_id": cid, "reason": "not found as a direct grant; nothing to remove"})
             return "gone"
         data = {"class_id": cid, "permset": grant.permset, "basis": auth["basis"],
                 "evidence_hash": auth["evidence_hash"], **extra}
@@ -126,11 +126,11 @@ def _finish_apply(eng: Engine, chain: Chain, adapter: Adapter, gid: str, intent:
         grant = store.get_grant(c, gid)
     try:
         adapter.remove(grant)
-    except AdapterError:
+    except Exception:   # any adapter failure: the outcome is unknown, ask again later
         try:
             if adapter.exists(grant):
                 return "in_flight"   # it didn't happen; reconcile runs it again
-        except AdapterError:
+        except Exception:   # any adapter failure: the outcome is unknown, ask again later
             return "in_flight"
     d = intent["body"]["data"]
     with store.tx(eng) as c:
@@ -149,7 +149,7 @@ def _settle_apply(eng: Engine, chain: Chain, adapter: Adapter, ch: dict) -> str:
         grant = store.get_grant(c, ch["grant_id"])
     try:
         still_there = adapter.exists(grant)
-    except AdapterError:
+    except Exception:   # any adapter failure: the outcome is unknown, ask again later
         return "in_flight"
     if still_there:
         return _finish_apply(eng, chain, adapter, ch["grant_id"], intent, SYSTEM)
@@ -195,11 +195,11 @@ def _finish_undo(eng: Engine, chain: Chain, adapter: Adapter, ch: dict, actor: d
             adapter.restore(grant, prior)
         elif not adapter.exists(grant):
             adapter.restore(grant, prior)
-    except AdapterError:
+    except Exception:   # any adapter failure: the outcome is unknown, ask again later
         try:
             if not adapter.exists(grant):
                 return "in_flight"
-        except AdapterError:
+        except Exception:   # any adapter failure: the outcome is unknown, ask again later
             return "in_flight"
     with store.tx(eng) as c:
         ud = chain.append("undo_done", actor=actor, subject=ch["grant_id"], idem=f"undone:{ch['undo_intent']}",

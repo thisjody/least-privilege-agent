@@ -8,10 +8,13 @@
 - 429: waits until ``X-Rate-Limit-Reset`` and retries (bounded); when ``X-Rate-Limit-Remaining`` reaches 0 it waits
   for the reset instead of spending a 429. 5xx and dropped connections: bounded exponential backoff. Every call
   is safe to repeat (DELETE is idempotent, the assignment POST has set semantics).
-- Lost response: a DELETE that committed but whose response was lost comes back 404 E0000007 on the retry; that
-  is reported as our removal. Any other 404 is ``already``.
+- Lost response: a DELETE that committed but whose connection dropped comes back 404 E0000007 on the retry; that
+  is reported as our removal, and a first-try 404 as ``already``. A 404 that names the app rather than the app user
+  (wrong or deleted app id) is an error, never "absent".
+- Restore re-assigns the app user with its prior profile. Downstream provisioning (an account the app deleted on
+  unassign) is the app's, and is not restored here.
 - Pagination follows ``Link: rel="next"`` only to the same origin and path (the token is never sent elsewhere)
-  and stops on a repeated cursor or an empty page.
+  refuses a repeated cursor, and stops on an empty page.
 Error bodies are surfaced as data in ``OktaError``, never acted on.
 """
 from __future__ import annotations
@@ -93,8 +96,8 @@ class OktaAdapter:
 
     def _wait_budget(self, family: str) -> None:
         remaining, reset = self._rl.get(family, (1, 0.0))
-        if remaining <= 0 and reset > self._now():
-            self._sleep(min(120.0, reset - self._now()))
+        if remaining <= 0:
+            self._sleep(min(120.0, max(1.0, reset - self._now())))   # a reset already past (clock skew) still waits
 
     def _note_rl(self, family: str, r: requests.Response) -> None:
         try:
@@ -200,6 +203,8 @@ class OktaAdapter:
 
     def usage(self, since: datetime, until: datetime) -> list[tuple[str, str, date]]:
         """(user, app, day) for every single sign-on to a configured app in the System Log window."""
+        if since.tzinfo is None or until.tzinfo is None:
+            raise ValueError("since and until must carry a timezone")
         events = self._get_all("/api/v1/logs", {"since": since.isoformat(), "until": until.isoformat(),
                                                 "filter": SSO})
         seen: set[tuple[str, str, date]] = set()
@@ -212,7 +217,9 @@ class OktaAdapter:
             if not isinstance(uid, str) or not _OKTA_ID.match(uid):
                 continue
             for t in e.get("target") or []:
-                aid = t.get("id") if isinstance(t, dict) else None
+                if not isinstance(t, dict):
+                    continue
+                aid = t.get("id")
                 if t.get("type") == "AppInstance" and isinstance(aid, str) and _OKTA_ID.match(aid) \
                         and (not self._apps or aid in self._apps):
                     seen.add((uid, aid, day))
@@ -230,7 +237,7 @@ class OktaAdapter:
         try:
             b = self._request("GET", f"{self._origin}/api/v1/apps/{app}/users/{uid}").json()
         except OktaError as e:
-            if e.status == 404:
+            if e.status == 404 and "(AppUser)" in e.summary:
                 return {"present": False, "app_user": None}
             raise
         if b.get("scope", "USER") != "USER":

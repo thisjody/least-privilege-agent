@@ -200,6 +200,23 @@ def test_usage_reads_sign_ons_from_the_system_log_across_pages():
     assert sum(1 for _, p in fake.requests if p.startswith("/api/v1/logs")) == 2
 
 
+def test_a_missing_app_is_an_error_not_an_absent_grant():
+    fake, clock = org()
+    with pytest.raises(OktaError):
+        adapter(fake, clock).snapshot(Grant("x", "00u1", "0oa404", "editor", "write"))
+
+
+def test_usage_skips_malformed_targets_and_needs_a_timezone():
+    fake, clock = org()
+    fake.sso("00u1", "0oa1", "2026-11-02T10:00:00.000Z")
+    fake.log[0]["target"].insert(0, "not-a-dict")
+    a = adapter(fake, clock)
+    got = a.usage(datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 11, 5, tzinfo=timezone.utc))
+    assert got == [("00u1", "0oa1", date(2026, 11, 2))]
+    with pytest.raises(ValueError):
+        a.usage(datetime(2026, 11, 1), datetime(2026, 11, 5))
+
+
 def test_apply_and_undo_through_okta_with_a_storm_and_a_lost_response(tmp_path):
     """One removal event and one apply_done per grant; undo puts the exact profile back."""
     fake, clock = org(n=3)

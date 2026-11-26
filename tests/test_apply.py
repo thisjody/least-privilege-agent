@@ -10,6 +10,7 @@ from sqlalchemy import select
 from apply_world import build, by_kind, class_row, present, set_hash
 from lpa import apply, store
 from lpa.adapters.base import AdapterError, Crash
+from lpa.adapters.fake import FakeOrg
 from lpa.models import Grant
 
 D0, D1 = date(2026, 11, 26), date(2026, 11, 27)
@@ -207,3 +208,51 @@ def test_fake_org_semantics(w):
     assert not w.org.exists(g)
     with pytest.raises(AdapterError):
         w.org.exists(Grant("nope", "u", "a", "p", "read"))
+
+
+class Brittle(FakeOrg):
+    """Raises a plain ValueError (not AdapterError) for chosen grants, as a malformed id does in Okta."""
+    bad_snapshot: set = set()
+    bad_remove: set = set()
+
+    def snapshot(self, grant):
+        if grant.id in self.bad_snapshot:
+            raise ValueError("not an id")
+        return super().snapshot(grant)
+
+    def remove(self, grant):
+        if grant.id in self.bad_remove:
+            raise ValueError("boom")
+        return super().remove(grant)
+
+
+def test_one_bad_grant_never_stops_the_rest(w):
+    org = Brittle(w.eng)
+    org.bad_snapshot, org.bad_remove = {"a1"}, {"a2"}
+    out = apply.run_auto(w.eng, w.chain, org, today=D0)
+    assert out["error"] == 1 and out["in_flight"] == 1 and out["applied"] == 2   # a3, a4 still went
+    assert apply.reconcile(w.eng, w.chain, org) == {"apply_in_flight": 1}         # no exception, nothing lost
+    org.bad_remove = set()
+    apply.reconcile(w.eng, w.chain, org)
+    assert changes(w)["a2"]["done"] and not present(w.eng)["a2"]
+
+
+def test_a_template_switched_off_mid_run_stops_the_rest_of_the_class(w):
+    """Authority is re-checked inside each intent's transaction, not only once per run."""
+    def switch_off(op, grant):
+        with store.tx(w.eng) as c:
+            t = store.get_template(c, "P1")
+            store.put_template(c, t.__class__(**{**t.__dict__, "auto": False}))
+        return False
+    w.org.crash_before = switch_off
+    apply.run_auto(w.eng, w.chain, w.org, today=D0)
+    assert len(by_kind(w.chain, "apply_intent")) == 1                 # a1 only; a2.. were refused
+
+
+def test_undo_settles_an_in_flight_apply_itself(w):
+    w.org.crash_after = 1
+    with pytest.raises(Crash):
+        apply.run_auto(w.eng, w.chain, w.org, today=D0)
+    assert not present(w.eng)["a1"] and changes(w)["a1"]["done"] is None
+    res = apply.undo(w.eng, w.chain, w.org, class_id=A1, by="ann")
+    assert res["ok"] and res["restored"] == 1 and present(w.eng)["a1"]
