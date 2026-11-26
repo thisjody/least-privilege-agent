@@ -1,0 +1,95 @@
+"""The agent's tools as plain functions, through the gate, on the real store. rules.candidates is part D's, so it is
+monkeypatched here with a stand-in that returns fixed evidence."""
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from lpa import rules, store
+from lpa.agent import tools
+from lpa.models import Grant, Proposal, User
+from lpa.policy.authz import LocalAuthorizer
+from lpa.receipts import Chain, Signer
+
+TODAY = date(2026, 11, 26)
+ALLOW = [(f"{s}", "can_call", f"tool:{t}") for s in ("user:alice", "agent:lpa-agent") for t in tools.TOOLS] + \
+        [(s, "reader", "app:crm") for s in ("user:alice", "agent:lpa-agent")]
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    with store.tx(eng) as c:
+        store.put_users(c, [User("u1", "employee", "eng"), User("u2", "contractor", "eng"), User("u3", "employee", "hr")])
+        store.put_grants(c, [Grant("g1", "u1", "crm", "crm-read", "read"), Grant("g2", "u2", "crm", "crm-read", "read"),
+                             Grant("g3", "u3", "crm", "crm-admin", "admin"), Grant("g4", "u3", "hr", "hr-read", "read")])
+        store.put_usage(c, [("u1", "crm", date(2026, 11, 1)), ("u3", "hr", date(2026, 11, 2))])
+
+    def fake(c, *, today, app=None, permset=None, window_days=90):
+        rows = [Proposal("g2", "contractor_ended", {"last_used": None, "window_days": 90, "days_seen": 365,
+                                                    "user_kind": "contractor"}),
+                Proposal("g3", "unused", {"last_used": "2026-01-03", "window_days": 90, "days_seen": 365,
+                                          "user_kind": "employee"}),
+                Proposal("g4", "unused", {"last_used": None, "window_days": 90, "days_seen": 365,
+                                          "user_kind": "employee"})]
+        where = {"g2": ("crm", "crm-read"), "g3": ("crm", "crm-admin"), "g4": ("hr", "hr-read")}
+        return [p for p in rows if (app is None or where[p.grant_id][0] == app)
+                and (permset is None or where[p.grant_id][1] == permset)]
+
+    monkeypatch.setattr(rules, "candidates", fake)
+    return tools.Ctx(eng, Chain(eng, Signer.generate()), LocalAuthorizer(ALLOW), "alice", TODAY)
+
+
+def kinds(ctx):
+    return [r["body"]["kind"] for r in ctx.chain.all()]
+
+
+def test_read_tools(ctx):
+    assert tools.call(ctx, "list_grants", app="crm")["permsets"] == [
+        {"permset": "crm-admin", "privilege": "admin", "grants": 1}, {"permset": "crm-read", "privilege": "read", "grants": 2}]
+    u = tools.call(ctx, "usage_summary", app="crm")
+    assert (u["holders"], u["used_in_window"]) == (3, 1)
+    assert tools.call(ctx, "list_groups", app="crm") == {"app": "crm", "classes": []}
+    assert kinds(ctx) == ["call"] * 3
+
+
+def test_propose_cut_writes_proposals_and_one_receipt(ctx):
+    r = tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="contractor_ended")
+    assert r["grants"] == 1 and r["evidence"]["never_used"] == 1
+    again = tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="contractor_ended")
+    assert again["receipt"] == r["receipt"]                      # same evidence: no second propose receipt
+    assert kinds(ctx) == ["call", "propose", "call"]
+    prop = ctx.chain.get(r["receipt"])["body"]
+    assert prop["subject"] == "crm|crm-read|contractor_ended" and prop["actor"] == {"user": "alice", "agent": "lpa-agent"}
+    with ctx.eng.connect() as c:
+        assert [(p.grant_id, p.reason) for p in store.all_proposals(c)] == [("g2", "contractor_ended")]
+    groups = tools.call(ctx, "list_groups", app="crm")["classes"]
+    assert groups == [{"permset": "crm-read", "reason": "contractor_ended", "proposed": 1, "route": None,
+                       "state": None, "severity": None}]
+
+
+def test_denied_calls_touch_nothing(ctx):
+    assert "denied" in tools.call(ctx, "propose_cut", app="hr", permset="hr-read", reason="unused")
+    assert "error" in tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="because")
+    with ctx.eng.connect() as c:
+        assert store.all_proposals(c) == []
+    assert kinds(ctx) == ["call", "call"]
+
+
+def test_propose_all(ctx):
+    out = tools.propose_all(ctx.eng, ctx.chain, user="alice", today=TODAY, authz=ctx.authz)
+    assert out == {"classes": 2, "proposed": 2, "denied": 1, "errors": 0}   # hr is not readable
+    assert kinds(ctx).count("propose") == 2 and kinds(ctx).count("call") == 3
+
+
+def test_arcade_mcp_app_has_exactly_the_four_tools():
+    pytest.importorskip("arcade_mcp_server")
+    names = sorted(t.definition.name for t in tools.build_mcp_app()._catalog)
+    assert names == ["ListGrants", "ListGroups", "ProposeCut", "UsageSummary"]
+
+
+def test_runner_imports_and_builds_its_tools():
+    pytest.importorskip("claude_agent_sdk")
+    from lpa.agent import run
+    assert run.run.__kwdefaults__["prompt"] and set(run._SCHEMAS) == set(tools.TOOLS)

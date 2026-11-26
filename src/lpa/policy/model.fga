@@ -1,0 +1,18 @@
+model
+  schema 1.1
+
+# A named person, and the agent acting for them.
+type user
+
+type agent
+
+# An app. reader: who may see its grants and usage. A person's app access and the agent's are both tuples here.
+type app
+  relations
+    define reader: [user, agent]
+
+# A tool the agent can call. On a person: that person lets the agent call it for them.
+# On an agent: the agent's own permission set. A call needs both, plus reader on the app it touches.
+type tool
+  relations
+    define can_call: [user, agent]
