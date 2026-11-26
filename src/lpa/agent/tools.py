@@ -91,11 +91,11 @@ def propose_cut(ctx: Ctx, *, app: str, permset: str, reason: str) -> dict[str, A
         raise ValueError("app, permset and reason must all be named")
     if reason not in REASONS:
         raise ValueError(f"reason must be one of {', '.join(REASONS)}")
-    for attempt in range(5):
+    for attempt in range(20):
         try:
             return _propose(ctx, ClassKey(app, permset, reason))
         except IntegrityError:   # another writer took the next receipt slot; redo the whole transaction
-            if attempt == 4:
+            if attempt == 19:
                 raise
     raise AssertionError("unreachable")
 
@@ -139,6 +139,8 @@ def call(ctx: Ctx, tool: str, **args: Any) -> dict[str, Any]:
         return fn(ctx, **args)
     except (TypeError, ValueError) as e:
         return {"error": str(e)}
+    except Exception as e:  # noqa: BLE001 - a failed tool is an error result, never an escape
+        return {"error": f"the tool failed ({type(e).__name__})"}
 
 
 def propose_all(eng: Engine, chain: Chain, *, user: str, today: date,

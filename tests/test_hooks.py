@@ -184,6 +184,7 @@ def test_retry_allowed_on_record_but_now_revoked_is_denied(tmp_path):
     revoked = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES[2:]), token=TOKEN))
     assert revoked.post("/pre", json=pre_req(), headers=AUTH).json()["code"] == "CHECK_FAILED"
     assert [b["data"]["allowed"] for b in calls(chain)] == [True, False]
+    assert ok.post("/post", json=post_req(), headers=AUTH).json()["code"] == "CHECK_FAILED"   # no seal after a refusal
 
 
 def test_access_filters_and_validates(env):

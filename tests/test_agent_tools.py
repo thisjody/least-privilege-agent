@@ -108,3 +108,11 @@ def test_propose_cut_retries_a_lost_receipt_slot(ctx):
     ctx.chain.append = append
     r = tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="contractor_ended")
     assert lost and r["grants"] == 1 and kinds(ctx) == ["call", "propose"]
+
+
+def test_a_failing_tool_is_an_error_not_an_escape(ctx, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(rules, "candidates", boom)
+    assert tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="unused") == {
+        "error": "the tool failed (RuntimeError)"}

@@ -61,7 +61,7 @@ def gate_call(authz: Authorizer, chain: Chain, *, user: str, agent: str, tool: s
         return Decision(False, str(b["data"].get("reason")))   # a denied call stays denied for its id
     deny = d if same else Decision(False, "this call id was already used for a different call, so it is denied")
     try:
-        chain.append("call", actor=actor, subject=str(tool),
+        chain.append("call", actor=actor, subject=str(tool), idem=f"refused:{call_id}",   # seal_call checks this
                      data={**data, "allowed": False, "reason": deny.reason, "retry_of": call_id})
     except Exception:  # noqa: BLE001
         pass
@@ -77,7 +77,7 @@ def seal_call(chain: Chain, *, call_id: str, user: str, agent: str, tool: str, s
     try:
         pre = recorded(chain, f"call:{call_id}")
         ok = (pre is not None and pre["body"]["data"].get("allowed") is True and pre["body"]["actor"] == actor
-              and pre["body"]["subject"] == str(tool))
+              and pre["body"]["subject"] == str(tool) and recorded(chain, f"refused:{call_id}") is None)
         d = Decision(True, "sealed") if ok else Decision(False, "no allowed call is on record for this result")
         out = hashlib.sha256(json.dumps(output, sort_keys=True, default=str).encode()).hexdigest()
         r = chain.append("call", actor=actor, subject=str(tool), idem=f"post:{call_id}" if ok else None,
