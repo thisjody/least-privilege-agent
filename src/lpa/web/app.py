@@ -281,10 +281,10 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             raise HTTPException(403, "Only this permission set's approver can undo this change.")
         ch = store.changes
 
-        def still_removed() -> int:
+        def still_removed() -> int:   # includes removals still in flight: their access may already be gone
             with eng.connect() as c:
                 return c.execute(select(func.count()).select_from(ch).where(
-                    ch.c.class_id == cid, ch.c.done.is_not(None), ch.c.undo_done.is_(None))).scalar() or 0
+                    ch.c.class_id == cid, ch.c.undo_done.is_(None))).scalar() or 0
         if not still_removed():
             flash(request, "Nothing to undo: no access from this group is removed right now.", "warn")
             return back("/applied")

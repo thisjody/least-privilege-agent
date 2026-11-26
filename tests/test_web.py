@@ -248,8 +248,25 @@ def test_approver_match_ignores_case(world, as_user, fake_apply):
     eng, _ = world
     with store.tx(eng) as c:
         store.put_template(c, Template("admin", "Alice"))
-    card = card_html(as_user("alice").get("/cards").text, "github")
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "github")
     assert 'value="approved"' in card
+    cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "github|admin|unused",
+                                   "evidence_hash": "hash-github-v1", "answer": "approved"})
+    assert fake_apply.calls[0][1]["approver"] == "Alice"     # apply compares the template's spelling exactly
+
+
+def test_undo_reaches_a_removal_still_in_flight(world, as_user, fake_apply):
+    """A removal whose response was lost has no done receipt yet, but the access may already be gone."""
+    eng, _ = world
+    with store.tx(eng) as c:
+        c.execute(insert(store.changes), [dict(grant_id="slack-00", class_id="slack|member|unused", intent="i-x",
+                                               done=None, prior="{}")])
+    cl = as_user("alice")
+    page = cl.get("/applied").text
+    r = cl.post("/applied/undo", data={"csrf": csrf_of(page), "class_id": "slack|member|unused"})
+    assert fake_apply.calls == [("undo", dict(class_id="slack|member|unused", by="alice"))]
+    assert "Undone" in r.text
 
 
 def test_non_approver_cannot_act(world, as_user, fake_apply):
