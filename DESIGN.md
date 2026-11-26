@@ -64,7 +64,7 @@ src/lpa/
   - Route: `auto` iff the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, and `replay.rate <= template.threshold`. Otherwise `card`.
   - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
   - It is idempotent per (class id, evidence_hash).
-- The CloudTrail importer is ported from `archive/v1:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
+- The CloudTrail importer is ported from `ok2:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
 
 ### Part A: apply and undo
 - `adapters.base.Adapter` (Protocol):
@@ -72,7 +72,7 @@ src/lpa/
   - `restore(grant: Grant, prior: dict) -> None` is idempotent.
   - `exists(grant: Grant) -> bool`.
 - `adapters.fake.FakeOrg(eng)` works on the `grants.present` column. It has fault hooks: `crash_before`, `crash_after` and `lose_response`. These are callables or counters that raise `Crash` at the named point. They model a lost response the way Okta does it (the change committed, the client never heard).
-- `adapters.okta.OktaAdapter` is ported from `archive/v1:src/lpa/adapters/okta.py`, cut to remove and restore one assignment plus read grants and System Log. Live tests are marked `live` and need `OKTA_ORG_URL` and `OKTA_API_TOKEN`.
+- `adapters.okta.OktaAdapter` is ported from `ok2:src/lpa/adapters/okta.py`, cut to remove and restore one assignment plus read grants and System Log. Live tests are marked `live` and need `OKTA_ORG_URL` and `OKTA_API_TOKEN`.
 - `apply.run_auto(eng, chain, adapter, *, today) -> dict`. For every class with `route='auto'` and `state='pending'`, it applies up to that permission set's `daily_cap` (counted from today's `apply_done` receipts). Anything over the cap gets a `denied` receipt and waits.
 - `apply.approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()) -> dict`.
   - `answer` is in `{approved, approved_except, rejected}`.
