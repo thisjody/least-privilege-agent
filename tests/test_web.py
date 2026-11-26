@@ -185,10 +185,10 @@ def test_stale_card_is_reported_not_done(world, as_user, fake_apply):
 
 def test_approve_except_passes_the_unchecked_ids(as_user, fake_apply):
     cl = as_user("alice")
-    card = card_html(cl.get("/cards").text, "jira")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
     shown = re.findall(r'name="shown" value="([^"]+)"', card)
-    assert len(shown) == 8
-    unchecked = [shown[2], shown[5]]
+    assert len(shown) == PER_CLASS
+    unchecked = [shown[2], shown[9]]
     keep = [g for g in shown if g not in unchecked]
     r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
                                        "evidence_hash": "hash-jira-v1", "answer": "approved_except",
@@ -197,6 +197,59 @@ def test_approve_except_passes_the_unchecked_ids(as_user, fake_apply):
     assert kind == "approve" and call["answer"] == "approved_except"
     assert call["except_ids"] == tuple(unchecked)
     assert "keeping 2 accounts" in r.text
+
+
+def test_approve_except_needs_every_account_on_screen(as_user, fake_apply):
+    """With only a sample shown, "approve checked only" would remove accounts the approver never saw."""
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "jira")
+    assert 'value="approved_except"' not in card and "Show all" in card
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved_except",
+                                       "shown": shown, "keep": shown[1:]})
+    assert r.status_code == 400 and fake_apply.calls == []
+
+
+def test_answering_an_answered_card_is_refused(world, as_user, fake_apply):
+    eng, _ = world
+    cl = as_user("alice")
+    page = cl.get("/cards").text
+    with store.tx(eng) as c:                             # answered in another tab
+        c.execute(update(store.classes).where(store.classes.c.id == "slack|member|unused").values(state="approved"))
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(page), "class_id": "slack|member|unused",
+                                       "evidence_hash": "hash-slack-v1", "answer": "rejected"})
+    assert fake_apply.calls == [] and "already answered" in r.text and "Rejected." not in r.text
+
+
+def test_failed_approve_is_reported_not_done(world, as_user, fake_apply, monkeypatch):
+    eng, _ = world
+
+    def half(eng_, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()):
+        with store.tx(eng_) as c:                        # state moved, then the change failed partway
+            c.execute(update(store.classes).where(store.classes.c.id == class_id).values(state=answer))
+        raise RuntimeError("adapter down")
+    monkeypatch.setattr(fake_apply, "approve", half)
+    cl = as_user("alice")
+    page = cl.get("/cards").text
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(page), "class_id": "slack|member|unused",
+                                       "evidence_hash": "hash-slack-v1", "answer": "approved"})
+    assert "failed partway" in r.text and "Approved." not in r.text
+
+
+def test_undo_with_nothing_removed_says_so(as_user, fake_apply):
+    cl = as_user("alice")
+    page = cl.get("/applied").text
+    r = cl.post("/applied/undo", data={"csrf": csrf_of(page), "class_id": "slack|member|unused"})
+    assert fake_apply.calls == [] and "Nothing to undo" in r.text
+
+
+def test_approver_match_ignores_case(world, as_user, fake_apply):
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "Alice"))
+    card = card_html(as_user("alice").get("/cards").text, "github")
+    assert 'value="approved"' in card
 
 
 def test_non_approver_cannot_act(world, as_user, fake_apply):

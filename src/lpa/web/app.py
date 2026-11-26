@@ -18,6 +18,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
@@ -131,6 +132,11 @@ def _grant_rows(c: Any, ids: list[str]) -> list[dict]:
     return rows
 
 
+def is_approver(t: Template | None, user: str) -> bool:
+    """Okta logins are case-insensitive, so the match is too."""
+    return bool(t) and hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
+
+
 def _card(c: Any, cl: dict, user: str, show_all: bool) -> dict:
     ids = cl["grant_ids"]
     shown = _grant_rows(c, ids if show_all else ids[:SAMPLE])
@@ -141,8 +147,7 @@ def _card(c: Any, cl: dict, user: str, show_all: bool) -> dict:
     return dict(cl, risk=RISK[cl["severity"]], safety=safety, safe=safe, shown=shown, more=len(ids) > len(shown),
                 sentence=f"Remove {key.permset} access to {key.app} from {_plural(len(ids), 'account')} "
                          f"that {reason}.",
-                approver=t.approver if t else None, can_act=bool(t and hmac.compare_digest(
-                    t.approver.encode(), user.encode())))
+                approver=t.approver if t else None, can_act=is_approver(t, user))
 
 
 def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) -> Starlette:
@@ -213,22 +218,31 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = store.get_template(c, ClassKey.parse(cid).permset) if row else None
         if not row or row["route"] != "card":
             raise HTTPException(404, "No such card.")
-        if not t or not hmac.compare_digest(t.approver.encode(), user.encode()):
+        if not is_approver(t, user):
             raise HTTPException(403, "Only this permission set's approver can answer this card.")
+        if row["state"] != "pending":
+            flash(request, "This card was already answered. Nothing was changed.", "warn")
+            return back("/cards")
         except_ids: tuple[str, ...] = ()
         if ans == "approved_except":
-            in_class = set(json.loads(row["grant_ids"]))
+            in_class, shown = json.loads(row["grant_ids"]), fields(form, "shown")
+            if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
+                raise HTTPException(400, "Show all accounts before approving only the checked ones.")
             keep = set(fields(form, "keep"))
-            except_ids = tuple(g for g in fields(form, "shown") if g in in_class and g not in keep)
+            except_ids = tuple(g for g in in_class if g not in keep)
         apply = importlib.import_module("lpa.apply")
-        try:
-            apply.approve(eng, chain, adapter, class_id=cid, approver=user, evidence_hash=field(form, "evidence_hash"),
-                          answer=ans, except_ids=except_ids)
+        failed = False
+        try:   # the template's own spelling of the approver, which apply compares exactly
+            apply.approve(eng, chain, adapter, class_id=cid, approver=t.approver,
+                          evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids)
         except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
             log.exception("approve failed for %s", cid)
+            failed = True
         with eng.connect() as c:
             state = c.execute(select(store.classes.c.state).where(store.classes.c.id == cid)).scalar()
-        if state == "pending":
+        if failed and state != "pending":
+            flash(request, "Not done: it failed partway. Check Applied and the record before trying again.", "warn")
+        elif failed or state != ans:
             flash(request, "Not done. The card may have changed since you opened it. Reload and look again.", "warn")
         elif ans == "rejected":
             flash(request, f"Rejected. Nothing was removed from {cid.split('|')[0]}.")
@@ -251,7 +265,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = r["template"]
             r.update(removed=n - undone, undone=undone, how="Automatic" if r["route"] == "auto" else
                      STATE.get(r["state"], r["state"]),
-                     can_act=bool(t and hmac.compare_digest(t.approver.encode(), user.encode())))
+                     can_act=is_approver(t, user))
         return render(request, "applied.html", rows=rows)
 
     async def undo(request: Request) -> Response:
@@ -263,17 +277,23 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = store.get_template(c, ClassKey.parse(cid).permset) if exists else None
         if not exists:
             raise HTTPException(404, "No such change.")
-        if not t or not hmac.compare_digest(t.approver.encode(), user.encode()):
+        if not is_approver(t, user):
             raise HTTPException(403, "Only this permission set's approver can undo this change.")
+        ch = store.changes
+
+        def still_removed() -> int:
+            with eng.connect() as c:
+                return c.execute(select(func.count()).select_from(ch).where(
+                    ch.c.class_id == cid, ch.c.done.is_not(None), ch.c.undo_done.is_(None))).scalar() or 0
+        if not still_removed():
+            flash(request, "Nothing to undo: no access from this group is removed right now.", "warn")
+            return back("/applied")
         apply = importlib.import_module("lpa.apply")
         try:
             apply.undo(eng, chain, adapter, class_id=cid, by=user)
         except Exception:  # noqa: BLE001
             log.exception("undo failed for %s", cid)
-        ch = store.changes
-        with eng.connect() as c:
-            left = c.execute(select(func.count()).select_from(ch).where(
-                ch.c.class_id == cid, ch.c.done.is_not(None), ch.c.undo_done.is_(None))).scalar()
+        left = still_removed()
         if left:
             flash(request, f"Not fully undone: {_plural(left, 'account')} still removed. Try again.", "warn")
         else:
@@ -284,7 +304,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         user = who(request)
         with eng.connect() as c:
             ts = store.all_templates(c)
-        rows = [dict(to_dict(t), can_act=hmac.compare_digest(t.approver.encode(), user.encode())) for t in ts]
+        rows = [dict(to_dict(t), can_act=is_approver(t, user)) for t in ts]
         return render(request, "templates.html", rows=rows)
 
     async def save_template(request: Request) -> Response:
@@ -301,17 +321,25 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             flash(request, "Not saved. Check the approver, the break rate (0 to 100), the risk level and the daily "
                            "limit.", "warn")
             return back("/templates")
-        with store.tx(eng) as c:
-            old = store.get_template(c, permset)
-            if old is None:
-                raise HTTPException(404, "No such template.")
-            if not hmac.compare_digest(old.approver.encode(), user.encode()):
-                raise HTTPException(403, "Only this template's approver can change it.")
-            new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
-                           threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
-            store.put_template(c, new)
-            chain.append("template_edit", actor={"user": user, "agent": "dashboard"}, subject=permset,
-                         data={"before": to_dict(old), "after": to_dict(new)}, conn=c)
+        for _ in range(5):   # the record append joins this transaction, so a lost race retries the whole save
+            try:
+                with store.tx(eng) as c:
+                    old = store.get_template(c, permset)
+                    if old is None:
+                        raise HTTPException(404, "No such template.")
+                    if not is_approver(old, user):
+                        raise HTTPException(403, "Only this template's approver can change it.")
+                    new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
+                                   threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
+                    store.put_template(c, new)
+                    chain.append("template_edit", actor={"user": user, "agent": "dashboard"}, subject=permset,
+                                 data={"before": to_dict(old), "after": to_dict(new)}, conn=c)
+                break
+            except IntegrityError:
+                continue
+        else:
+            flash(request, "Not saved: the record was busy. Try again.", "warn")
+            return back("/templates")
         flash(request, f"Saved {permset}. The change is in the record.")
         return back("/templates")
 

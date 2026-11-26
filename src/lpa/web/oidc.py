@@ -72,8 +72,10 @@ class OktaOIDC:
                     m = r.json()
             except (httpx.HTTPError, ValueError) as e:
                 raise SignInError(f"could not reach Okta: {e}") from e
-            if m.get("issuer") != self.issuer:
+            if not isinstance(m, dict) or m.get("issuer") != self.issuer:
                 raise SignInError("Okta's published issuer does not match OKTA_ORG_URL")
+            if not all(isinstance(m.get(k), str) for k in ("authorization_endpoint", "token_endpoint", "jwks_uri")):
+                raise SignInError("Okta's published settings are missing an endpoint")
             self._meta = m
         return self._meta
 
@@ -107,7 +109,8 @@ class OktaOIDC:
                            headers={"Accept": "application/json"})
                 if r.status_code != 200:
                     raise SignInError("Okta refused the sign-in code")
-                token = r.json().get("id_token")
+                body = r.json()
+                token = body.get("id_token") if isinstance(body, dict) else None
                 k = h.get(m["jwks_uri"])
                 k.raise_for_status()
                 jwks = k.json()

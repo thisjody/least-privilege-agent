@@ -40,9 +40,9 @@
     {% if c.can_act %}
     <div class="actions">
       <button type="submit" name="answer" value="approved" class="primary">Approve all {{ c.grant_ids|length }}</button>
-      <button type="submit" name="answer" value="approved_except">Approve checked only</button>
+      {% if not c.more %}<button type="submit" name="answer" value="approved_except">Approve checked only</button>{% endif %}
       <button type="submit" name="answer" value="rejected" class="quiet">Reject</button>
-      <span class="hint">Unchecked accounts keep their access.</span>
+      <span class="hint">{% if c.more %}To keep some accounts, show all first.{% else %}Unchecked accounts keep their access.{% endif %}</span>
     </div>
   </form>
     {% else %}

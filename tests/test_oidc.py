@@ -127,6 +127,15 @@ def test_wrong_state_is_refused_before_the_code_is_used(client, fake):
     assert r.status_code == 403 and fake.token_requests == [] and not signed_in(client)
 
 
+def test_malformed_token_reply_is_refused_not_a_crash(client, fake, monkeypatch):
+    q = begin(client, fake)
+    real = fake.__call__
+    monkeypatch.setattr(FakeIssuer, "__call__", lambda self, req: httpx.Response(200, json=["not", "an", "object"])
+                        if req.url.path == "/oauth2/v1/token" else real(req))
+    r = client.get("/callback", params={"code": "c1", "state": q["state"]}, follow_redirects=False)
+    assert r.status_code == 403 and not signed_in(client)
+
+
 def test_verify_id_token_refuses_an_unpublished_key(fake):
     now = int(time.time())
     tok = jwt.encode({"iss": ISS, "aud": CLIENT_ID, "sub": "x", "iat": now, "exp": now + 60, "nonce": "n"},
