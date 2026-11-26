@@ -59,7 +59,8 @@ proposals = Table("proposals", meta,
                   Column("evidence", Text, nullable=False),   # JSON
                   Column("receipt", String))                  # the propose receipt id
 
-# A decided class: auto or card. A card's state moves pending -> approved / approved_except / rejected.
+# A decided class: auto or card. state: pending -> applied (auto, fully done) | approved | approved_except |
+# rejected; an undo moves it to undone.
 classes = Table("classes", meta,
                 Column("id", String, primary_key=True),       # ClassKey.id()
                 Column("severity", String, nullable=False),

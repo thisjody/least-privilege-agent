@@ -103,14 +103,16 @@ AUTO = dict(permset="p", approver="pat", auto=True)
 @given(t=templates, s=sev, k=st.integers(0, 50), extra=st.integers(0, 50))
 @example(t=Template(**AUTO, threshold=1.0, ceiling="HIGH"), s="HIGH", k=0, extra=5)       # HIGH never auto
 @example(t=Template(**AUTO, threshold=0.25, ceiling="MED"), s="MED", k=1, extra=3)        # rate == threshold
-@example(t=Template(**AUTO, threshold=0.0, ceiling="LOW"), s="LOW", k=0, extra=4)         # 0 of 4 at 0%
+@example(t=Template(**AUTO, threshold=0.0, ceiling="LOW"), s="LOW", k=0, extra=4)         # 0 of 4 at 0%: too few cases
 @example(t=Template(**AUTO, threshold=1.0, ceiling="MED"), s="LOW", k=0, extra=0)         # no history counts as 100%
 @example(t=Template(**AUTO, threshold=1.0, ceiling="LOW"), s="MED", k=0, extra=9)         # over the ceiling
+@example(t=Template(**AUTO, threshold=0.0, ceiling="LOW"), s="LOW", k=0, extra=10)        # 0 of 10: enough
+@example(t=Template(**AUTO, threshold=0.0, ceiling="LOW"), s="LOW", k=0, extra=9)         # 0 of 9: one short
 def test_routing_rule(t, s, k, extra):
     r = Replay(k, k + extra, 365)
     route, why = decide.route(t, s, r)
     want = (t is not None and t.auto and SEVERITY_ORDER[s] <= SEVERITY_ORDER[t.ceiling] and s != "HIGH"
-            and r.rate <= t.threshold)
+            and r.n >= decide.MIN_N and r.rate <= t.threshold)
     assert route == ("auto" if want else "card")
     assert why and why.endswith(".")
 

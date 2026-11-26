@@ -76,6 +76,10 @@ def _any_in(sorted_days: list[int], lo: int, hi: int) -> bool:
     return i < len(sorted_days) and sorted_days[i] < hi
 
 
+# Fewer past cases than this is too little history to trust, at any break rate (0 of 3 proves nothing).
+MIN_N = 10
+
+
 def route(t: Template | None, sev: Severity, r: Replay) -> tuple[str, str]:
     """auto iff the template exists, allows auto, severity is within its ceiling and not HIGH, and the replay's
     break rate is within its threshold. Returns (route, one plain sentence why)."""
@@ -91,6 +95,8 @@ def route(t: Template | None, sev: Severity, r: Replay) -> tuple[str, str]:
         return "card", f"{who} risk {sev} is above the template's automatic limit of {t.ceiling}. {line}."
     if r.rate > t.threshold:
         return "card", f"{who} {line} ({_pct(r.rate)}), over the template's limit of {_pct(t.threshold)}."
+    if r.n < MIN_N:
+        return "card", f"{who} only {r.n} past cases to check against, fewer than the {MIN_N} needed to trust it."
     return "auto", f"Goes automatically: {line}, within the template's limit of {_pct(t.threshold)}."
 
 

@@ -44,7 +44,7 @@ KIND = {"call": "Agent call", "propose": "Proposed", "decide": "Routed", "approv
         "apply_intent": "Removal started", "apply_done": "Removed", "undo_intent": "Restore started",
         "undo_done": "Restored", "template_edit": "Template changed", "denied": "Refused"}
 STATE = {"approved": "Approved", "approved_except": "Approved with exceptions", "rejected": "Rejected",
-         "pending": "Waiting"}
+         "pending": "Waiting", "applied": "Applied automatically", "undone": "Undone"}
 HEADERS = [(b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; form-action 'self'"),
            (b"x-frame-options", b"DENY"), (b"x-content-type-options", b"nosniff"),
            (b"referrer-policy", b"same-origin"), (b"cache-control", b"no-store")]
