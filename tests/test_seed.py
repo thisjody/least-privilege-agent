@@ -86,3 +86,9 @@ def test_deterministic(tmp_path):
     assert seed.seed(a, **kw) == seed.seed(b, **kw)
     seed.seed(other, seed=8, **kw)
     assert _fingerprint(a) == _fingerprint(b) != _fingerprint(other)
+
+
+def test_short_history_does_not_crash(tmp_path):
+    eng = store.connect(f"sqlite:///{tmp_path}/s.db")
+    counts = seed.seed(eng, today=TODAY, n_grants=300, days=100)
+    assert counts["break_glass"] >= 2

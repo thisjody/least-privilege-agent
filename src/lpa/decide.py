@@ -31,13 +31,14 @@ def severity(grant: Grant, user_kind: str = "employee") -> Severity:
 
 def replay(c: Connection, key: ClassKey, *, today: date, window_days: int = 90, horizon_days: int = 30) -> Replay:
     """Apply the class's rule at every monthly cut date the history allows (a full window before it, a full horizon
-    after it, before today). n counts the grants it would have cut; k those whose user used the app within
+    after it, before today and before the history ends). n counts the grants it would have cut; k those whose user used the app within
     ``horizon_days`` after the cut. The population is the users the rule looks at today (active users for
     ``unused``, off accounts for the other reasons): an account's past on/off state isn't recorded."""
-    lo, _ = store.history_span(c)
+    lo, hi = store.history_span(c)
     days_seen = rules.history_days(c, today)
-    if lo is None:
+    if lo is None or hi is None:
         return Replay(0, 0, 0)
+    end = min(today, hi + timedelta(days=1))   # past the last recorded day, silence is not evidence of non-use
     g, u = store.grants, store.users
     rows = c.execute(select(g.c.user, g.c.granted_on, u.c.kind, u.c.active).join(u, u.c.id == g.c.user)
                      .where(g.c.app == key.app, g.c.permset == key.permset)).all()
@@ -56,7 +57,7 @@ def replay(c: Connection, key: ClassKey, *, today: date, window_days: int = 90, 
         if cut - timedelta(days=window_days) < lo:
             break
         m += 1
-        if cut + timedelta(days=horizon_days) > today:
+        if cut + timedelta(days=horizon_days) > end:
             continue
         t, w, h = cut.toordinal(), window_days, horizon_days
         for user, gon in members:
@@ -105,21 +106,37 @@ def evidence_hash(key: ClassKey, grant_ids: tuple[str, ...], r: Replay, sev: Sev
 
 def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
     """Group proposals by class, decide each, and write the classes rows and decide receipts. Riskiest first.
-    Same evidence twice is a no-op; new evidence for a class replaces its row and puts it back to pending."""
+
+    A proposal counts only while its grant is still a candidate for the same reason today (present, still unused),
+    so a stale proposal never reaches a class. Same evidence and decision twice is a no-op. New evidence for an open
+    (pending) class replaces its row. An open class keeps the grants already removed under it (so a class part-way
+    through its daily cap keeps its record) and is withdrawn only when it has no grants left at all. An answered
+    class (any state but pending) is final and left alone, and is not in the result."""
     with eng.connect() as c:
-        props = store.all_proposals(c)
-        groups: dict[ClassKey, list[str]] = defaultdict(list)
+        live = {(p.grant_id, p.reason) for p in rules.candidates(c, today=today)}
+        props = [p for p in store.all_proposals(c) if (p.grant_id, p.reason) in live]
+        states = dict(c.execute(select(store.classes.c.id, store.classes.c.state)).all())
+        final = {cid for cid, st in states.items() if st != "pending"}
+        applied: dict[str, set[str]] = defaultdict(set)
+        for gid, cid in c.execute(select(store.changes.c.grant_id, store.changes.c.class_id)):
+            applied[cid].add(gid)
+        groups: dict[ClassKey, set[str]] = defaultdict(set)
         kinds = dict(c.execute(select(store.users.c.id, store.users.c.kind)).all())
         grants = {r["id"]: store.row_to_grant(r) for r in c.execute(select(store.grants)).mappings()}
         sev_of: dict[str, Severity] = {}
+        pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
-            gr = grants.get(p.grant_id)
-            if gr is None:
-                continue
-            groups[ClassKey(gr.app, gr.permset, p.reason)].append(gr.id)
-            sev_of[gr.id] = severity(gr, kinds.get(gr.user, "employee"))
+            if p.grant_id in grants:
+                gr = grants[p.grant_id]
+                pairs.append((gr.id, ClassKey(gr.app, gr.permset, p.reason)))
+        for gid, key in pairs:
+            if gid in grants:
+                groups[key].add(gid)
+                sev_of[gid] = severity(grants[gid], kinds.get(grants[gid].user, "employee"))
         out = []
         for key in sorted(groups, key=ClassKey.id):
+            if key.id() in final:
+                continue
             ids = tuple(sorted(groups[key]))
             sev = max((sev_of[i] for i in ids), key=SEVERITY_ORDER.__getitem__)
             r = replay(c, key, today=today)
@@ -127,6 +144,9 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
             out.append(DecidedClass(key, sev, ids, r, rt, why))  # type: ignore[arg-type]
     for d in out:
         _write(eng, chain, d)
+    for cid in sorted(set(states) - final):
+        if ClassKey.parse(cid) not in groups:
+            _withdraw(eng, chain, cid)
     return sorted(out, key=lambda d: (-SEVERITY_ORDER[d.severity], d.route != "card", d.key.id()))
 
 
@@ -134,17 +154,32 @@ def _write(eng: Engine, chain: Chain, d: DecidedClass) -> None:
     cid, h = d.key.id(), evidence_hash(d.key, d.grant_ids, d.replay, d.severity)
     cl = store.classes
     with eng.begin() as c:
-        cur = c.execute(select(cl.c.evidence_hash).where(cl.c.id == cid)).scalar()
-        if cur == h:
+        prior = c.execute(select(cl.c.evidence_hash, cl.c.state, cl.c.route, cl.c.why)
+                          .where(cl.c.id == cid)).first()
+        if prior is not None and (prior[1] != "pending" or tuple(prior) == (h, "pending", d.route, d.why)):
             return
-        rec = chain.append("decide", actor=SYSTEM, subject=cid, idem=f"decide:{cid}:{h}", conn=c,
-                           data={"route": d.route, "severity": d.severity, "grants": len(d.grant_ids),
-                                 "k": d.replay.k, "n": d.replay.n, "days_seen": d.replay.days_seen,
-                                 "evidence_hash": h, "why": d.why})
+        data = {"route": d.route, "severity": d.severity, "grants": len(d.grant_ids), "k": d.replay.k,
+                "n": d.replay.n, "days_seen": d.replay.days_seen, "evidence_hash": h, "why": d.why}
+        # one receipt per (class, evidence, decision): a template change on the same evidence is a new decision
+        idem = "decide:" + hashlib.sha256(canonical({"class": cid, **data})).hexdigest()
+        rec = chain.append("decide", actor=SYSTEM, subject=cid, idem=idem, conn=c, data=data)
         row = dict(severity=d.severity, grant_ids=json.dumps(list(d.grant_ids)), replay_k=d.replay.k,
                    replay_n=d.replay.n, days_seen=d.replay.days_seen, route=d.route, why=d.why, state="pending",
                    evidence_hash=h, decided_receipt=rec["id"])
-        if cur is None:
+        if prior is None:
             c.execute(cl.insert().values(id=cid, **row))
         else:
             c.execute(cl.update().where(cl.c.id == cid).values(**row))
+
+
+def _withdraw(eng: Engine, chain: Chain, cid: str) -> None:
+    cl = store.classes
+    with eng.begin() as c:
+        row = c.execute(select(cl.c.evidence_hash, cl.c.state).where(cl.c.id == cid)).first()
+        if row is None or row[1] != "pending" or c.execute(
+                select(store.changes.c.grant_id).where(store.changes.c.class_id == cid).limit(1)).first():
+            return
+        chain.append("decide", actor=SYSTEM, subject=cid, idem=f"withdraw:{cid}:{row[0]}", conn=c,
+                     data={"withdrawn": True, "evidence_hash": row[0],
+                           "why": "No grant in this class is still a candidate, so the class was withdrawn."})
+        c.execute(cl.delete().where(cl.c.id == cid))

@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from lpa import store
-from lpa.importers.cloudtrail import ImportFailed, import_into, privilege
+from lpa.importers.cloudtrail import ImportFailed, import_into, principal_of, privilege
 
 FIX = Path(__file__).parent / "fixtures" / "cloudtrail"
 ALICE = "arn:aws:iam::123456789012:user/alice"
@@ -69,3 +69,15 @@ def test_one_principal_two_kinds_fails(tmp_path, eng):
     (tmp_path / "x.json.gz").write_bytes(gzip.compress(body.encode()))
     with pytest.raises(ImportFailed):
         import_into(eng, tmp_path)
+
+
+def test_corrupt_deflate_fails_as_import_failed(tmp_path, eng):
+    data = gzip.compress(b'{"Records": []}' * 50)
+    (tmp_path / "x.json.gz").write_bytes(data[:10] + b"\xff" * 8 + data[18:])
+    with pytest.raises(ImportFailed):
+        import_into(eng, tmp_path)
+
+
+def test_unknown_identity_types_are_counted_as_other():
+    assert principal_of({"type": "SomethingNew", "arn": "arn:aws:iam::1:user/x"}) == "identity_type:other"
+    assert principal_of({"type": "AWSService"}) == "identity_type:AWSService"

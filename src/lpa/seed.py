@@ -140,7 +140,8 @@ def seed(eng: Engine, *, seed: int = 7, today: date, n_grants: int = 12000, days
     for i in range(n(0.0005)):
         uid = person("breakglass", "break_glass", i, dept="security")
         grant(uid, "aws", "aws-admin", "admin")
-        for off in rng.sample(range(120, days), rng.randint(1, 2)):
+        span = range(min(120, days // 2), days)
+        for off in rng.sample(span, min(len(span), rng.randint(1, 2))):
             used.add((uid, "aws", day(off)))
 
     tpls = templates()

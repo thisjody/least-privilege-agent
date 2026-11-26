@@ -41,7 +41,7 @@ def build(eng):
                              Grant("ge", "a", "X", "Q", "write", granted_on=OLD),
                              Grant("gs", "s", "Y", "R", "write", granted_on=OLD)])
         store.put_usage(c, [("b", "X", ago(200)), ("b", "X", ago(75)), ("c", "X", ago(10)), ("e", "X", ago(60)), ("h", "X", ago(50)),
-                            ("s", "Y", ago(5))])
+                            ("s", "Y", ago(5)), ("s", "Y", ago(1))])   # the history runs to yesterday
         store.put_template(c, Template("P", "pat", auto=True, threshold=0.02, ceiling="MED"))
 
 
@@ -154,7 +154,7 @@ def test_decide_is_idempotent(eng):
     before, n = rows(eng), chain.count()
     with store.tx(eng) as c:     # an approver answered a card; deciding again on the same evidence keeps that
         c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="approved"))
-    assert run(eng, chain) == first
+    assert run(eng, chain) == [d for d in first if d.key.id() != "X|P|unused"]   # answered: final, not redecided
     after = rows(eng)
     assert chain.count() == n
     assert [dict(r, state=None) for r in after] == [dict(r, state=None) for r in before]
@@ -181,3 +181,98 @@ def test_new_evidence_makes_a_new_decision(eng):
     back = next(r for r in rows(eng) if r["id"] == "X|P|unused")
     assert back["evidence_hash"] == old["evidence_hash"] and back["decided_receipt"] == old["decided_receipt"]
     assert len([r for r in chain.all() if r["body"]["kind"] == "decide"]) == 4
+
+
+# ---- fixes from the desk review: each of these failed on b80b991 -----------------------------------------------
+
+def run_at(eng, chain, today):
+    with store.tx(eng) as c:
+        for p in rules.candidates(c, today=today):
+            store.put_proposal(c, p, None)
+    return decide.decide(eng, chain, today=today)
+
+
+def decide_receipts(chain, cid):
+    return [r for r in chain.all() if r["body"]["kind"] == "decide" and r["body"]["subject"] == cid]
+
+
+def test_answered_class_survives_a_later_day(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:
+        c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="approved"))
+    before = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    out = run_at(eng, chain, TODAY + timedelta(days=1))           # days_seen moves to 201
+    assert next(r for r in rows(eng) if r["id"] == "X|P|unused") == before
+    assert "X|P|unused" not in {d.key.id() for d in out}
+    assert len(decide_receipts(chain, "X|P|unused")) == 1
+
+
+def test_applied_class_is_final(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    before = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    with store.tx(eng) as c:                     # every grant in the class was removed (still 'pending', as auto is)
+        for gid in ("ga", "gf"):
+            c.execute(store.changes.insert().values(grant_id=gid, class_id="X|P|unused", intent="i", done="d",
+                                                    prior="{}"))
+            c.execute(store.grants.update().where(store.grants.c.id == gid).values(present=False))
+    run(eng, chain)
+    assert next(r for r in rows(eng) if r["id"] == "X|P|unused") == before
+
+
+def test_stale_proposals_are_dropped_and_empty_classes_withdrawn(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:                     # a starts using X again: ga and ge are no longer candidates
+        store.put_usage(c, [("a", "X", ago(1))])
+    out = {d.key.id(): d for d in run(eng, chain)}
+    assert out["X|P|unused"].grant_ids == ("gf",)
+    assert "X|Q|unused" not in out and "X|Q|unused" not in {r["id"] for r in rows(eng)}
+    w = decide_receipts(chain, "X|Q|unused")[-1]["body"]["data"]
+    assert w["withdrawn"] is True
+    n = chain.count()
+    run(eng, chain)
+    assert chain.count() == n                     # withdrawing again writes nothing
+
+
+def test_template_change_on_same_evidence_redecides(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    assert next(r for r in rows(eng) if r["id"] == "X|P|unused")["route"] == "card"
+    with store.tx(eng) as c:
+        store.put_template(c, Template("P", "pat", auto=True, threshold=0.5, ceiling="MED"))
+    out = {d.key.id(): d for d in run(eng, chain)}
+    row = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    assert out["X|P|unused"].route == "auto" and row["route"] == "auto" and "within" in row["why"]
+    assert len(decide_receipts(chain, "X|P|unused")) == 2
+    assert row["decided_receipt"] == decide_receipts(chain, "X|P|unused")[-1]["id"]
+
+
+def test_replay_stops_where_the_history_ends(eng):
+    build(eng)                                   # the last recorded day is the day before TODAY
+    later = TODAY + timedelta(days=200)
+    with eng.connect() as c:
+        # cuts 40, 70 and 100 days before TODAY are the only ones with a full horizon inside the data:
+        # a n3 k0; b n1 k1 (cut at 100, used at 75); c n3 k0 (its use 10 days before is outside the horizon of the
+        # cut at 40); f n1 (too young until the cut at 40); e n2 k1 (used 60 days before, broken at the cut at 70)
+        assert decide.replay(c, ClassKey("X", "P", "unused"), today=later) == Replay(2, 10, 400)
+
+
+def test_partly_applied_class_drops_grants_that_are_used_again(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:                     # the daily cap let ga through; gf waits for tomorrow
+        c.execute(store.changes.insert().values(grant_id="ga", class_id="X|P|unused", intent="i", done="d",
+                                                prior="{}"))
+        c.execute(store.grants.update().where(store.grants.c.id == "ga").values(present=False))
+        store.put_usage(c, [("f", "X", ago(1))])  # then f used the app: gf must not be removed tomorrow
+    out = {d.key.id(): d for d in run(eng, chain)}
+    row = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    assert json.loads(row["grant_ids"]) == ["ga"] and out["X|P|unused"].grant_ids == ("ga",)
+    assert row["state"] == "pending"
