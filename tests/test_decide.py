@@ -261,3 +261,18 @@ def test_replay_stops_where_the_history_ends(eng):
         # a n3 k0; b n1 k1 (cut at 100, used at 75); c n3 k0 (its use 10 days before is outside the horizon of the
         # cut at 40); f n1 (too young until the cut at 40); e n2 k1 (used 60 days before, broken at the cut at 70)
         assert decide.replay(c, ClassKey("X", "P", "unused"), today=later) == Replay(2, 10, 400)
+
+
+def test_partly_applied_class_drops_grants_that_are_used_again(eng):
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:                     # the daily cap let ga through; gf waits for tomorrow
+        c.execute(store.changes.insert().values(grant_id="ga", class_id="X|P|unused", intent="i", done="d",
+                                                prior="{}"))
+        c.execute(store.grants.update().where(store.grants.c.id == "ga").values(present=False))
+        store.put_usage(c, [("f", "X", ago(1))])  # then f used the app: gf must not be removed tomorrow
+    out = {d.key.id(): d for d in run(eng, chain)}
+    row = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    assert json.loads(row["grant_ids"]) == ["ga"] and out["X|P|unused"].grant_ids == ("ga",)
+    assert row["state"] == "pending"

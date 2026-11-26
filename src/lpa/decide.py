@@ -109,24 +109,30 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
 
     A proposal counts only while its grant is still a candidate for the same reason today (present, still unused),
     so a stale proposal never reaches a class. Same evidence and decision twice is a no-op. New evidence for an open
-    class replaces its row; an open class left with no grants is withdrawn. A class that is answered (any state but
-    pending) or has any change applied is final and left alone, and is not in the result."""
+    (pending) class replaces its row. An open class keeps the grants already removed under it (so a class part-way
+    through its daily cap keeps its record) and is withdrawn only when it has no grants left at all. An answered
+    class (any state but pending) is final and left alone, and is not in the result."""
     with eng.connect() as c:
         live = {(p.grant_id, p.reason) for p in rules.candidates(c, today=today)}
         props = [p for p in store.all_proposals(c) if (p.grant_id, p.reason) in live]
         states = dict(c.execute(select(store.classes.c.id, store.classes.c.state)).all())
-        final = {cid for cid, st in states.items() if st != "pending"} | set(
-            c.execute(select(store.changes.c.class_id).distinct()).scalars())
-        groups: dict[ClassKey, list[str]] = defaultdict(list)
+        final = {cid for cid, st in states.items() if st != "pending"}
+        applied: dict[str, set[str]] = defaultdict(set)
+        for gid, cid in c.execute(select(store.changes.c.grant_id, store.changes.c.class_id)):
+            applied[cid].add(gid)
+        groups: dict[ClassKey, set[str]] = defaultdict(set)
         kinds = dict(c.execute(select(store.users.c.id, store.users.c.kind)).all())
         grants = {r["id"]: store.row_to_grant(r) for r in c.execute(select(store.grants)).mappings()}
         sev_of: dict[str, Severity] = {}
+        pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
-            gr = grants.get(p.grant_id)
-            if gr is None:
-                continue
-            groups[ClassKey(gr.app, gr.permset, p.reason)].append(gr.id)
-            sev_of[gr.id] = severity(gr, kinds.get(gr.user, "employee"))
+            if p.grant_id in grants:
+                gr = grants[p.grant_id]
+                pairs.append((gr.id, ClassKey(gr.app, gr.permset, p.reason)))
+        for gid, key in pairs:
+            if gid in grants:
+                groups[key].add(gid)
+                sev_of[gid] = severity(grants[gid], kinds.get(grants[gid].user, "employee"))
         out = []
         for key in sorted(groups, key=ClassKey.id):
             if key.id() in final:
@@ -150,7 +156,7 @@ def _write(eng: Engine, chain: Chain, d: DecidedClass) -> None:
     with eng.begin() as c:
         prior = c.execute(select(cl.c.evidence_hash, cl.c.state, cl.c.route, cl.c.why)
                           .where(cl.c.id == cid)).first()
-        if prior is not None and (_final(c, cid, prior[1]) or tuple(prior) == (h, "pending", d.route, d.why)):
+        if prior is not None and (prior[1] != "pending" or tuple(prior) == (h, "pending", d.route, d.why)):
             return
         data = {"route": d.route, "severity": d.severity, "grants": len(d.grant_ids), "k": d.replay.k,
                 "n": d.replay.n, "days_seen": d.replay.days_seen, "evidence_hash": h, "why": d.why}
@@ -170,15 +176,10 @@ def _withdraw(eng: Engine, chain: Chain, cid: str) -> None:
     cl = store.classes
     with eng.begin() as c:
         row = c.execute(select(cl.c.evidence_hash, cl.c.state).where(cl.c.id == cid)).first()
-        if row is None or _final(c, cid, row[1]):
+        if row is None or row[1] != "pending" or c.execute(
+                select(store.changes.c.grant_id).where(store.changes.c.class_id == cid).limit(1)).first():
             return
         chain.append("decide", actor=SYSTEM, subject=cid, idem=f"withdraw:{cid}:{row[0]}", conn=c,
                      data={"withdrawn": True, "evidence_hash": row[0],
                            "why": "No grant in this class is still a candidate, so the class was withdrawn."})
         c.execute(cl.delete().where(cl.c.id == cid))
-
-
-def _final(c: Connection, cid: str, state: str) -> bool:
-    """Re-checked inside the writing transaction, so a change applied since decide read the table still counts."""
-    return state != "pending" or c.execute(select(store.changes.c.grant_id)
-                                           .where(store.changes.c.class_id == cid).limit(1)).first() is not None
