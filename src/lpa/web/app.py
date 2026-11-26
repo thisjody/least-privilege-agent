@@ -1,0 +1,394 @@
+"""The dashboard an IAM admin uses: cards riskiest first, applied changes with undo, templates, and the signed record.
+
+Server-rendered (Starlette + Jinja2). Every POST carries a CSRF token. Only a template's approver may answer its
+cards, undo its changes or edit it; everyone else sees read-only pages. Changes go through ``lpa.apply`` (imported
+when used), so the dashboard itself never touches a grant.
+"""
+from __future__ import annotations
+
+import hmac
+import importlib
+import json
+import logging
+import os
+import secrets
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from lpa import receipts, store
+from lpa.models import SEVERITY_ORDER, ClassKey, Replay, Template, to_dict
+
+log = logging.getLogger("lpa.web")
+HERE = Path(__file__).parent
+SAMPLE = 8            # grants shown per card before "show all"
+RECORD_LIMIT = 50     # latest records shown
+ANSWERS = ("approved", "approved_except", "rejected")
+RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
+REASON = {"unused": "haven't used it in {w} days",
+          "inactive_user": "belong to people who are no longer active",
+          "contractor_ended": "belong to contractors whose contract has ended"}
+KIND = {"call": "Agent call", "propose": "Proposed", "decide": "Routed", "approve": "Approver's answer",
+        "apply_intent": "Removal started", "apply_done": "Removed", "undo_intent": "Restore started",
+        "undo_done": "Restored", "template_edit": "Template changed", "denied": "Refused"}
+STATE = {"approved": "Approved", "approved_except": "Approved with exceptions", "rejected": "Rejected",
+         "pending": "Waiting"}
+HEADERS = [(b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; form-action 'self'"),
+           (b"x-frame-options", b"DENY"), (b"x-content-type-options", b"nosniff"),
+           (b"referrer-policy", b"same-origin"), (b"cache-control", b"no-store")]
+
+
+class _SecurityHeaders:
+    def __init__(self, app: Any):
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        async def send_with(msg: dict) -> None:
+            if msg["type"] == "http.response.start":
+                msg["headers"] = list(msg.get("headers", [])) + HEADERS
+            await send(msg)
+        await self.app(scope, receive, send_with)
+
+
+def _identity() -> tuple[str | None, Any, str, bool]:
+    """(dev user, Okta client, session secret, https-only cookie). Refuses to start on an unsafe setup."""
+    dev = os.environ.get("LPA_DEV_USER", "").strip()
+    org = os.environ.get("OKTA_ORG_URL", "").strip()
+    secret = os.environ.get("LPA_SESSION_SECRET", "")
+    if dev and org:
+        raise RuntimeError("Set LPA_DEV_USER (local use) or OKTA_ORG_URL (Okta sign-in), not both.")
+    if dev:
+        return dev, None, secret or secrets.token_urlsafe(32), False
+    if not org:
+        raise RuntimeError("Set LPA_DEV_USER for local use, or OKTA_ORG_URL, OKTA_CLIENT_ID, OKTA_CLIENT_SECRET "
+                           "and LPA_BASE_URL for Okta sign-in.")
+    if len(secret) < 32:
+        raise RuntimeError("LPA_SESSION_SECRET must be set (32 or more characters) to sign session cookies.")
+    from lpa.web.oidc import OktaOIDC
+    base = os.environ.get("LPA_BASE_URL", "").strip()
+    oidc = OktaOIDC(org, os.environ.get("OKTA_CLIENT_ID", ""), os.environ.get("OKTA_CLIENT_SECRET", ""), base)
+    return None, oidc, secret, base.startswith("https://")
+
+
+def history_days(c: Any) -> int:
+    lo, hi = store.history_span(c)
+    return (hi - lo).days + 1 if lo and hi else 0
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+
+def _span(days: int) -> str:
+    return "the last year" if days >= 360 else f"the last {_plural(days, 'day')}"
+
+
+def replay_line(rp: Replay) -> tuple[str, bool]:
+    """The one sentence that says whether history backs this removal, and whether it reads as safe."""
+    if rp.n == 0:
+        return (f"No past removals like this in {_span(rp.days_seen)} of history, "
+                "so there is no evidence yet that it is safe."), False
+    pct = f" ({rp.k / rp.n:.0%})" if rp.k else ""
+    return f"{rp.k:,} of {rp.n:,} would have broken in {_span(rp.days_seen)}{pct}.", rp.k == 0
+
+
+def risk_order(cl: dict) -> tuple:
+    rp = cl["replay"]
+    return (-SEVERITY_ORDER[cl["severity"]], -rp.rate, -len(cl["grant_ids"]), cl["id"])
+
+
+def _load_classes(c: Any, *where: Any) -> list[dict]:
+    out = []
+    for r in c.execute(select(store.classes).where(*where)).mappings():
+        key = ClassKey.parse(r["id"])
+        out.append(dict(r, key=key, replay=Replay(r["replay_k"], r["replay_n"], r["days_seen"]),
+                        grant_ids=json.loads(r["grant_ids"]), template=store.get_template(c, key.permset)))
+    return out
+
+
+def _grant_rows(c: Any, ids: list[str]) -> list[dict]:
+    if not ids:
+        return []
+    g, u, p = store.grants, store.users, store.proposals
+    q = (select(g.c.id, g.c.user, g.c.privilege, g.c.via, g.c.present, u.c.kind, p.c.evidence)
+         .select_from(g.outerjoin(u, u.c.id == g.c.user).outerjoin(p, p.c.grant_id == g.c.id))
+         .where(g.c.id.in_(ids)).order_by(g.c.id))
+    rows = []
+    for r in c.execute(q).mappings():
+        ev = json.loads(r["evidence"]) if r["evidence"] else {}
+        rows.append(dict(r, last_used=ev.get("last_used") or "Never", window=ev.get("window_days")))
+    return rows
+
+
+def is_approver(t: Template | None, user: str) -> bool:
+    """Okta logins are case-insensitive, so the match is too."""
+    return bool(t) and hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
+
+
+def _card(c: Any, cl: dict, user: str, show_all: bool) -> dict:
+    ids = cl["grant_ids"]
+    shown = _grant_rows(c, ids if show_all else ids[:SAMPLE])
+    key, t = cl["key"], cl["template"]
+    window = next((r["window"] for r in shown if r["window"]), 90)
+    reason = REASON.get(key.reason, "are proposed for removal ({r})").format(w=window, r=key.reason)
+    safety, safe = replay_line(cl["replay"])
+    return dict(cl, risk=RISK[cl["severity"]], safety=safety, safe=safe, shown=shown, more=len(ids) > len(shown),
+                sentence=f"Remove {key.permset} access to {key.app} from {_plural(len(ids), 'account')} "
+                         f"that {reason}.",
+                approver=t.approver if t else None, can_act=is_approver(t, user))
+
+
+def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) -> Starlette:
+    dev_user, oidc, secret, https_only = _identity()
+    jenv = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(default=True))
+    jenv.filters["plural"] = _plural
+
+    def who(request: Request) -> str:
+        u = dev_user or request.session.get("user")
+        if not u:
+            raise HTTPException(303, headers={"Location": "/login"})
+        return u
+
+    def csrf(request: Request) -> str:
+        tok = request.session.get("csrf")
+        if not tok:
+            tok = request.session["csrf"] = secrets.token_urlsafe(32)
+        return tok
+
+    async def checked_form(request: Request) -> Any:
+        form = await request.form()
+        want, got = request.session.get("csrf"), form.get("csrf")
+        if not (want and isinstance(got, str) and hmac.compare_digest(want.encode(), got.encode())):
+            raise HTTPException(403, "This form has expired. Reload the page and try again.")
+        return form
+
+    def field(form: Any, name: str) -> str:
+        v = form.get(name)
+        return v if isinstance(v, str) else ""
+
+    def fields(form: Any, name: str) -> list[str]:
+        return [v for v in form.getlist(name) if isinstance(v, str)]
+
+    def flash(request: Request, text: str, kind: str = "ok") -> None:
+        request.session["flash"] = {"text": text, "kind": kind}
+
+    def render(request: Request, name: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+        with eng.connect() as c:
+            days = history_days(c)
+        ctx.setdefault("user", dev_user or request.session.get("user"))
+        ctx.update(csrf=csrf(request), history_days=days, flash=request.session.pop("flash", None),
+                   page=name.removesuffix(".html"), can_sign_out=oidc is not None, today=today)
+        return HTMLResponse(jenv.get_template(name).render(**ctx), status_code=status)
+
+    def back(path: str) -> RedirectResponse:
+        return RedirectResponse(path, status_code=303)
+
+    def home(request: Request) -> Response:
+        return back("/cards")
+
+    def cards(request: Request) -> HTMLResponse:
+        user = who(request)
+        show = request.query_params.get("all")
+        with eng.connect() as c:
+            pending = sorted(_load_classes(c, store.classes.c.route == "card", store.classes.c.state == "pending"),
+                             key=risk_order)
+            items = [_card(c, cl, user, cl["id"] == show) for cl in pending]
+        return render(request, "cards.html", cards=items, mine=sum(1 for i in items if i["can_act"]))
+
+    async def answer(request: Request) -> Response:
+        user = who(request)
+        form = await checked_form(request)
+        cid, ans = field(form, "class_id"), field(form, "answer")
+        if ans not in ANSWERS:
+            raise HTTPException(400, "Unknown answer.")
+        with eng.connect() as c:
+            row = c.execute(select(store.classes).where(store.classes.c.id == cid)).mappings().first()
+            t = store.get_template(c, ClassKey.parse(cid).permset) if row else None
+        if not row or row["route"] != "card":
+            raise HTTPException(404, "No such card.")
+        if not is_approver(t, user):
+            raise HTTPException(403, "Only this permission set's approver can answer this card.")
+        if row["state"] != "pending":
+            flash(request, "This card was already answered. Nothing was changed.", "warn")
+            return back("/cards")
+        except_ids: tuple[str, ...] = ()
+        if ans == "approved_except":
+            in_class, shown = json.loads(row["grant_ids"]), fields(form, "shown")
+            if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
+                raise HTTPException(400, "Show all accounts before approving only the checked ones.")
+            keep = set(fields(form, "keep"))
+            except_ids = tuple(g for g in in_class if g not in keep)
+        apply = importlib.import_module("lpa.apply")
+        failed = False
+        try:   # the template's own spelling of the approver, which apply compares exactly
+            apply.approve(eng, chain, adapter, class_id=cid, approver=t.approver,
+                          evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids)
+        except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
+            log.exception("approve failed for %s", cid)
+            failed = True
+        with eng.connect() as c:
+            state = c.execute(select(store.classes.c.state).where(store.classes.c.id == cid)).scalar()
+        if failed and state != "pending":
+            flash(request, "Not done: it failed partway. Check Applied and the record before trying again.", "warn")
+        elif failed or state != ans:
+            flash(request, "Not done. The card may have changed since you opened it. Reload and look again.", "warn")
+        elif ans == "rejected":
+            flash(request, f"Rejected. Nothing was removed from {cid.split('|')[0]}.")
+        else:
+            kept = f", keeping {_plural(len(except_ids), 'account')}" if except_ids else ""
+            flash(request, f"Approved{kept}. See Applied to undo.")
+        return back("/cards")
+
+    def applied(request: Request) -> HTMLResponse:
+        user = who(request)
+        ch = store.changes
+        q = (select(ch.c.class_id, func.count().label("n"),
+                    func.sum(case((ch.c.undo_done.is_not(None), 1), else_=0)).label("undone"))
+             .where(ch.c.done.is_not(None)).group_by(ch.c.class_id))
+        with eng.connect() as c:
+            counts = {r["class_id"]: r for r in c.execute(q).mappings()}
+            rows = sorted(_load_classes(c, store.classes.c.id.in_(list(counts))), key=risk_order) if counts else []
+        for r in rows:
+            n, undone = counts[r["id"]]["n"], counts[r["id"]]["undone"] or 0
+            t = r["template"]
+            r.update(removed=n - undone, undone=undone, how="Automatic" if r["route"] == "auto" else
+                     STATE.get(r["state"], r["state"]),
+                     can_act=is_approver(t, user))
+        return render(request, "applied.html", rows=rows)
+
+    async def undo(request: Request) -> Response:
+        user = who(request)
+        form = await checked_form(request)
+        cid = field(form, "class_id")
+        with eng.connect() as c:
+            exists = c.execute(select(store.classes.c.id).where(store.classes.c.id == cid)).scalar()
+            t = store.get_template(c, ClassKey.parse(cid).permset) if exists else None
+        if not exists:
+            raise HTTPException(404, "No such change.")
+        if not is_approver(t, user):
+            raise HTTPException(403, "Only this permission set's approver can undo this change.")
+        ch = store.changes
+
+        def still_removed() -> int:   # includes removals still in flight: their access may already be gone
+            with eng.connect() as c:
+                return c.execute(select(func.count()).select_from(ch).where(
+                    ch.c.class_id == cid, ch.c.undo_done.is_(None))).scalar() or 0
+        if not still_removed():
+            flash(request, "Nothing to undo: no access from this group is removed right now.", "warn")
+            return back("/applied")
+        apply = importlib.import_module("lpa.apply")
+        try:
+            apply.undo(eng, chain, adapter, class_id=cid, by=user)
+        except Exception:  # noqa: BLE001
+            log.exception("undo failed for %s", cid)
+        left = still_removed()
+        if left:
+            flash(request, f"Not fully undone: {_plural(left, 'account')} still removed. Try again.", "warn")
+        else:
+            flash(request, "Undone. Access is restored.")
+        return back("/applied")
+
+    def templates_page(request: Request) -> HTMLResponse:
+        user = who(request)
+        with eng.connect() as c:
+            ts = store.all_templates(c)
+        rows = [dict(to_dict(t), can_act=is_approver(t, user)) for t in ts]
+        return render(request, "templates.html", rows=rows)
+
+    async def save_template(request: Request) -> Response:
+        user = who(request)
+        form = await checked_form(request)
+        permset = field(form, "permset")
+        try:
+            pct = float(field(form, "threshold"))
+            cap = int(field(form, "daily_cap"))
+        except ValueError:
+            pct, cap = -1.0, -1
+        approver, ceiling = field(form, "approver").strip(), field(form, "ceiling")
+        if not approver or not 0 <= pct <= 100 or cap < 0 or ceiling not in SEVERITY_ORDER:
+            flash(request, "Not saved. Check the approver, the break rate (0 to 100), the risk level and the daily "
+                           "limit.", "warn")
+            return back("/templates")
+        for _ in range(5):   # the record append joins this transaction, so a lost race retries the whole save
+            try:
+                with store.tx(eng) as c:
+                    old = store.get_template(c, permset)
+                    if old is None:
+                        raise HTTPException(404, "No such template.")
+                    if not is_approver(old, user):
+                        raise HTTPException(403, "Only this template's approver can change it.")
+                    new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
+                                   threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
+                    store.put_template(c, new)
+                    chain.append("template_edit", actor={"user": user, "agent": "dashboard"}, subject=permset,
+                                 data={"before": to_dict(old), "after": to_dict(new)}, conn=c)
+                break
+            except IntegrityError:
+                continue
+        else:
+            flash(request, "Not saved: the record was busy. Try again.", "warn")
+            return back("/templates")
+        flash(request, f"Saved {permset}. The change is in the record.")
+        return back("/templates")
+
+    def record(request: Request) -> HTMLResponse:
+        who(request)
+        rs = chain.all()
+        problems = receipts.verify(rs, chain.signer.public_key)
+        latest = [dict(seq=r["body"]["seq"], at=r["body"]["at"], kind=KIND.get(r["body"]["kind"], r["body"]["kind"]),
+                       actor=r["body"]["actor"], subject=r["body"]["subject"], id=r["id"][:12],
+                       data=json.dumps(r["body"]["data"], sort_keys=True)[:160])
+                  for r in reversed(rs[-RECORD_LIMIT:])]
+        return render(request, "record.html", latest=latest, total=len(rs), problems=problems)
+
+    def login(request: Request) -> Response:
+        if dev_user:
+            return back("/cards")
+        from lpa.web.oidc import SignInError
+        try:
+            return back(oidc.start(request.session))
+        except SignInError as e:
+            log.warning("sign-in start failed: %s", e)
+            return render(request, "signed_out.html", 502, message="Okta could not be reached. Try again shortly.")
+
+    def callback(request: Request) -> Response:
+        from lpa.web.oidc import SignInError
+        if dev_user:
+            return back("/cards")
+        try:
+            user = oidc.finish(request.session, dict(request.query_params))
+        except SignInError as e:
+            log.warning("sign-in refused: %s", e)
+            request.session.pop("user", None)
+            return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
+        request.session.clear()
+        request.session["user"] = user
+        return back("/cards")
+
+    async def logout(request: Request) -> Response:
+        await checked_form(request)
+        request.session.clear()
+        return render(request, "signed_out.html", user=None, message="You're signed out.")
+
+    routes = [Route("/", home), Route("/cards", cards), Route("/cards/answer", answer, methods=["POST"]),
+              Route("/applied", applied), Route("/applied/undo", undo, methods=["POST"]),
+              Route("/templates", templates_page), Route("/templates/save", save_template, methods=["POST"]),
+              Route("/record", record), Route("/login", login), Route("/callback", callback),
+              Route("/logout", logout, methods=["POST"]),
+              Mount("/static", StaticFiles(directory=HERE / "static"), name="static")]
+    mw = [Middleware(_SecurityHeaders),
+          Middleware(SessionMiddleware, secret_key=secret, session_cookie="lpa_session", max_age=8 * 3600,
+                     same_site="lax", https_only=https_only)]
+    return Starlette(routes=routes, middleware=mw)

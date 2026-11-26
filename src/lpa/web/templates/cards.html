@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Cards{% endblock %}
+{% block main %}
+<div class="page-head">
+  <h1>Cards</h1>
+  <p class="sub">{% if cards %}{{ cards|length|plural("card") }} waiting, riskiest first. {{ mine }} {{ "is" if mine == 1 else "are" }} yours to answer.{% else %}Nothing is waiting. Everything proposed has been answered or went automatically.{% endif %}</p>
+</div>
+
+{% for c in cards %}
+<article class="card risk-{{ c.severity|lower }}" id="card-{{ loop.index }}">
+  <header class="card-head">
+    <span class="badge">{{ c.risk }}</span>
+    <h2>{{ c.key.app }} <span class="sep">/</span> {{ c.key.permset }}</h2>
+    <span class="count">{{ c.grant_ids|length|plural("account") }}</span>
+  </header>
+  <p class="lede">{{ c.sentence }}</p>
+  <p class="safety {{ 'ok' if c.safe else 'warn' }}">{{ c.safety }}</p>
+  <p class="why">{{ c.why }}</p>
+
+  {% if c.can_act %}<form method="post" action="/cards/answer">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="class_id" value="{{ c.id }}">
+    <input type="hidden" name="evidence_hash" value="{{ c.evidence_hash }}">{% endif %}
+    <table class="grants">
+      <thead><tr>
+        {% if c.can_act %}<th class="chk"><input type="checkbox" data-all checked aria-label="Select all shown"></th>{% endif %}
+        <th>Account</th><th>Kind</th><th>Access</th><th>Last used</th>
+      </tr></thead>
+      <tbody>
+      {% for g in c.shown %}
+        <tr>
+          {% if c.can_act %}<td class="chk"><input type="hidden" name="shown" value="{{ g.id }}"><input type="checkbox" name="keep" value="{{ g.id }}" checked aria-label="Remove {{ g.user }}"></td>{% endif %}
+          <td>{{ g.user }}</td><td>{{ (g.kind or "unknown")|replace("_", " ") }}</td><td>{{ g.privilege }}{% if g.via == "GROUP" %} (by group){% endif %}</td><td class="num">{{ g.last_used }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if c.more %}<p class="more">Showing {{ c.shown|length }} of {{ c.grant_ids|length }}. <a href="/cards?all={{ c.id|urlencode }}#card-{{ loop.index }}">Show all</a></p>{% endif %}
+
+    {% if c.can_act %}
+    <div class="actions">
+      <button type="submit" name="answer" value="approved" class="primary">Approve all {{ c.grant_ids|length }}</button>
+      {% if not c.more %}<button type="submit" name="answer" value="approved_except">Approve checked only</button>{% endif %}
+      <button type="submit" name="answer" value="rejected" class="quiet">Reject</button>
+      <span class="hint">{% if c.more %}To keep some accounts, show all first.{% else %}Unchecked accounts keep their access.{% endif %}</span>
+    </div>
+  </form>
+    {% else %}
+    <p class="readonly">{% if c.approver %}Only {{ c.approver }} can answer this card.{% else %}No template names an approver for {{ c.key.permset }}, so nobody can answer this yet.{% endif %}</p>
+    {% endif %}
+</article>
+{% endfor %}
+{% endblock %}

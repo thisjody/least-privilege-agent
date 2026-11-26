@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Applied{% endblock %}
+{% block main %}
+<div class="page-head">
+  <h1>Applied</h1>
+  <p class="sub">Access that has been removed, automatically or by an approver. Undo puts it back exactly as it was. Undoing an automatic change also turns off automatic removal for that permission set.</p>
+</div>
+{% if rows %}
+<table class="list">
+  <thead><tr><th>Permission set</th><th>Risk</th><th>How</th><th class="num">Removed</th><th class="num">Restored</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><strong>{{ r.key.app }}</strong> <span class="sep">/</span> {{ r.key.permset }}<div class="small">{{ r.key.reason|replace("_", " ") }}</div></td>
+    <td><span class="badge risk-{{ r.severity|lower }}">{{ {"LOW": "Low", "MED": "Medium", "HIGH": "High"}[r.severity] }}</span></td>
+    <td>{{ r.how }}</td>
+    <td class="num">{{ "{:,}".format(r.removed) }}</td>
+    <td class="num">{{ "{:,}".format(r.undone) }}</td>
+    <td class="right">
+      {% if r.removed and r.can_act %}
+      <form method="post" action="/applied/undo" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="class_id" value="{{ r.id }}">
+        <button type="submit">Undo</button>
+      </form>
+      {% elif r.removed %}<span class="small">{{ r.template.approver if r.template else "No approver" }} can undo</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="empty">Nothing has been removed yet.</p>
+{% endif %}
+{% endblock %}
