@@ -347,7 +347,8 @@ def test_oauth_refreshes_once_on_401_and_carries_on():
 def test_oauth_401_after_a_fresh_token_is_an_error_not_a_loop():
     fake, clock = org()
     a = oauth_adapter(fake, clock)
-    fake.token_ttl = 0                                                # every token is dead on arrival
+    issue = fake._token
+    fake._token = lambda req: (r := issue(req), fake.revoke_tokens(), r)[-1]   # every token is dead on arrival
     with pytest.raises(OktaError) as e:
         a.list_grants()
     assert e.value.status == 401 and len(fake.token_requests) == 2

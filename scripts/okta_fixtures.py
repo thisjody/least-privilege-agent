@@ -19,7 +19,7 @@ Prints export OKTA_SERVICE_CLIENT_ID=... . The SSWS token is the bootstrap here 
 makes real single sign-ons, so the System Log has user.authentication.sso events the adapter reads as usage. For
 each pair in SIGNINS it activates the user without email, sets a random password (held in memory only, new each
 run), signs in through /api/v1/authn and follows /login/sessionCookieRedirect to the app's embed link. The org's
-default app policy asks for two factors, so the lpa-test apps are moved to their own app sign-in policy,
+default app policy asks for two factors, so the apps in SIGNINS are moved to their own app sign-in policy,
 lpa-test-signin: password only, and only for members of the lpa-test-signin group (everyone else is denied).
 Prints export OKTA_TEST_SIGNINS=<user>:<app>,... . --teardown removes the policy and the group.
 """
@@ -203,9 +203,13 @@ def service_app() -> None:
     roles = call("GET", f"/oauth2/v1/clients/{cid}/roles").json()
     role = next((r for r in roles if r.get("type") == "APP_ADMIN"), None) or \
         call("POST", f"/oauth2/v1/clients/{cid}/roles", json={"type": "APP_ADMIN"}).json()
-    for label in APPS:
-        a = call("GET", f"/api/v1/apps/{app_id(label)}").json()
-        call("PUT", f"/oauth2/v1/clients/{cid}/roles/{role['id']}/targets/catalog/apps/{a['name']}/{a['id']}")
+    try:
+        for label in APPS:
+            a = call("GET", f"/api/v1/apps/{app_id(label)}").json()
+            call("PUT", f"/oauth2/v1/clients/{cid}/roles/{role['id']}/targets/catalog/apps/{a['name']}/{a['id']}")
+    except SystemExit:
+        call("DELETE", f"/oauth2/v1/clients/{cid}/roles/{role['id']}")   # never leave an untargeted APP_ADMIN
+        raise
     print(f"export OKTA_SERVICE_CLIENT_ID={cid}")
 
 

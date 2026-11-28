@@ -71,7 +71,7 @@ def test_turning_provisioning_on_redecides_an_open_auto_class_and_changes_its_ev
 
 
 def test_an_app_with_no_provisioning_record_is_off(eng):
-    """Sources that can't push deprovisioning (the seed, CloudTrail) write no row; Okta always writes one."""
+    """A non-Okta app with no row (CloudTrail, a hand-built world) is off; an Okta app with no row is on (below)."""
     world(eng, provisioning=None)
     assert decide_z(eng)[0].route == "auto"
 
