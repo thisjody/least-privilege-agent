@@ -94,6 +94,7 @@ class DecidedClass:
     route: Literal["auto", "card"]
     why: str                        # one plain sentence: why it routed where it did
     cid: str = ""                   # the classes row id (key id, or key id + "#N" for a later batch)
+    provisioning: bool = False      # the app pushes deprovisioning: always a card, with a warning
 
 
 def to_dict(obj: Any) -> dict[str, Any]:

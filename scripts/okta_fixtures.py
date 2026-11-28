@@ -6,13 +6,35 @@ Idempotent: everything is named lpa-test-*, found by name before it is created. 
 (activate=false), so Okta sends no email. Each app gets two custom app-user attributes, role and privilege, which
 the adapter reads as the grant's permission set and privilege. Prints shell exports: OKTA_APPS, OKTA_TEST_APP_ID,
 OKTA_TEST_USER_ID. Remove everything with --teardown.
+
+    OKTA_PRIVATE_KEY=<path to a PEM key> python scripts/okta_fixtures.py --service-app
+
+creates (or updates) the OAuth API service app lpa-service: client credentials with private_key_jwt, the key's
+public JWK registered (kid = its RFC 7638 thumbprint), exactly the adapter's SCOPES granted, and the admin role
+APP_ADMIN scoped to the lpa-test-* apps only (it can change only those apps; Okta still lets it read other apps).
+Prints export OKTA_SERVICE_CLIENT_ID=... . The SSWS token is the bootstrap here only. --teardown removes the service app too.
+
+    python scripts/okta_fixtures.py --signins
+
+makes real single sign-ons, so the System Log has user.authentication.sso events the adapter reads as usage. For
+each pair in SIGNINS it activates the user without email, sets a random password (held in memory only, new each
+run), signs in through /api/v1/authn and follows /login/sessionCookieRedirect to the app's embed link. The org's
+default app policy asks for two factors, so the apps in SIGNINS are moved to their own app sign-in policy,
+lpa-test-signin: password only, and only for members of the lpa-test-signin group (everyone else is denied).
+Prints export OKTA_TEST_SIGNINS=<user>:<app>,... . --teardown removes the policy and the group.
 """
 from __future__ import annotations
 
 import os
+import secrets
 import sys
+import time
+from pathlib import Path
 
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from lpa.adapters.okta import SCOPES, public_jwk, jwk_thumbprint  # noqa: E402
 
 BASE = os.environ["OKTA_ORG_URL"].rstrip("/")
 S = requests.Session()
@@ -59,11 +81,20 @@ def user_id(login: str) -> str | None:
 def setup() -> None:
     apps: dict[str, str] = {}
     for label, url in APPS.items():
-        # a custom sign-on (SWA) app: unlike a bookmark app, it has an app-user profile we can add fields to
-        aid = app_id(label, kind="AUTO_LOGIN") or call("POST", "/api/v1/apps", json={
-            "label": label, "signOnMode": "AUTO_LOGIN",
+        # a custom SAML app: it has an app-user profile we can add fields to, and Okta signs a person in to it
+        # server-side (an SWA app needs the browser plugin), so --signins leaves real SSO events in the System Log.
+        # The ACS URL is never contacted: nothing posts the SAML response on.
+        aid = app_id(label, kind="SAML_2_0") or call("POST", "/api/v1/apps", json={
+            "label": label, "signOnMode": "SAML_2_0",
             "visibility": {"autoSubmitToolbar": False, "hide": {"iOS": True, "web": True}},
-            "settings": {"signOn": {"redirectUrl": url, "loginUrl": url}}}).json()["id"]
+            "settings": {"signOn": {
+                "ssoAcsUrl": f"{url}/saml/acs", "recipient": f"{url}/saml/acs", "destination": f"{url}/saml/acs",
+                "audience": url, "subjectNameIdTemplate": "${user.userName}",
+                "subjectNameIdFormat": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+                "responseSigned": True, "assertionSigned": True, "signatureAlgorithm": "RSA_SHA256",
+                "digestAlgorithm": "SHA256", "honorForceAuthn": True,
+                "authnContextClassRef": "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"}}}
+        ).json()["id"]
         apps[label] = aid
         call("POST", f"/api/v1/meta/schemas/apps/{aid}/default", json={"definitions": {"custom": {
             "id": "#custom", "type": "object", "properties": {
@@ -81,7 +112,111 @@ def setup() -> None:
     print(f"export OKTA_TEST_USER_ID={users['lpa-test-2']}")
 
 
+SERVICE = "lpa-service"
+SIGNIN = "lpa-test-signin"                      # the group and the app sign-in policy
+SIGNINS = [(1, "lpa-test-wiki"), (3, "lpa-test-wiki"), (4, "lpa-test-crm")]
+
+
+def group_id(name: str) -> str | None:
+    return next((g["id"] for g in call("GET", "/api/v1/groups", params={"q": name}).json()
+                 if g["profile"]["name"] == name), None)
+
+
+def policy_id(name: str) -> str | None:
+    return next((p["id"] for p in call("GET", "/api/v1/policies", params={"type": "ACCESS_POLICY"}).json()
+                 if p["name"] == name), None)
+
+
+def signins() -> None:
+    gid = group_id(SIGNIN) or call("POST", "/api/v1/groups", json={"profile": {
+        "name": SIGNIN, "description": "lpa test users that may sign in with a password only"}}).json()["id"]
+    pid = policy_id(SIGNIN) or call("POST", "/api/v1/policies", json={
+        "type": "ACCESS_POLICY", "name": SIGNIN, "description": "lpa-test apps only"}).json()["id"]
+    rules = call("GET", f"/api/v1/policies/{pid}/rules").json()
+    for r in rules:   # the catch-all: anyone not in the group is denied
+        if r.get("system") and r["actions"]["appSignOn"]["access"] != "DENY":
+            r["actions"]["appSignOn"]["access"] = "DENY"
+            r["actions"]["appSignOn"].pop("verificationMethod", None)
+            call("PUT", f"/api/v1/policies/{pid}/rules/{r['id']}", json=r)
+    if not any(r["name"] == SIGNIN for r in rules):
+        call("POST", f"/api/v1/policies/{pid}/rules", json={
+            "name": SIGNIN, "type": "ACCESS_POLICY", "priority": 0,
+            "conditions": {"people": {"groups": {"include": [gid]}}},
+            "actions": {"appSignOn": {"access": "ALLOW", "verificationMethod": {
+                "type": "ASSURANCE", "factorMode": "1FA", "reauthenticateIn": "PT2H",
+                "constraints": [{"knowledge": {"types": ["password"]}}]}}}})
+    out = []
+    for i, label in SIGNINS:
+        login = f"lpa-test-{i}@example.com"
+        uid, aid = user_id(f"lpa-test-{i}"), app_id(label)
+        if not uid or not aid:
+            raise SystemExit("run the setup first (no --signins)")
+        call("PUT", f"/api/v1/apps/{aid}/policies/{pid}")
+        call("PUT", f"/api/v1/groups/{gid}/users/{uid}")
+        pw = secrets.token_urlsafe(18) + "Aa1!"
+        call("POST", f"/api/v1/users/{uid}", json={"credentials": {"password": {"value": pw}}})
+        if call("GET", f"/api/v1/users/{uid}").json()["status"] != "ACTIVE":
+            call("POST", f"/api/v1/users/{uid}/lifecycle/activate", params={"sendEmail": "false"})
+        r = requests.post(f"{BASE}/api/v1/authn", json={"username": login, "password": pw}, timeout=20,
+                          headers={"Accept": "application/json"})
+        st = r.json() if r.ok else {}
+        if st.get("status") != "SUCCESS":
+            raise SystemExit(f"sign-in for {login} -> {r.status_code} {st.get('status') or r.text[:200]}")
+        link = call("GET", f"/api/v1/apps/{aid}").json()["_links"]["appLinks"][0]["href"]
+        if not link.startswith(BASE + "/"):
+            raise SystemExit("the app's embed link is not on the org")
+        browser = requests.Session()   # a fresh cookie jar per person, like a browser
+        browser.get(f"{BASE}/login/sessionCookieRedirect", params={"token": st["sessionToken"], "redirectUrl": link},
+                    timeout=30)
+        out.append(f"{uid}:{aid}")
+        time.sleep(1)
+    print(f"export OKTA_TEST_SIGNINS={','.join(out)}")
+
+
+def service_app() -> None:
+    from cryptography.hazmat.primitives import serialization
+    key = serialization.load_pem_private_key(Path(os.environ["OKTA_PRIVATE_KEY"]).read_bytes(), password=None)
+    jwk = public_jwk(key.public_key())
+    jwk.update(kid=jwk_thumbprint(jwk), use="sig", alg="ES256" if jwk["kty"] == "EC" else "RS256")
+    oauth = {"application_type": "service", "grant_types": ["client_credentials"], "response_types": ["token"],
+             "jwks": {"keys": [jwk]}, "dpop_bound_access_tokens": False}
+    body = {"name": "oidc_client", "label": SERVICE, "signOnMode": "OPENID_CONNECT",
+            "credentials": {"oauthClient": {"token_endpoint_auth_method": "private_key_jwt"}},
+            "settings": {"oauthClient": oauth}}
+    aid = app_id(SERVICE, kind="OPENID_CONNECT")
+    if aid:
+        cur = call("GET", f"/api/v1/apps/{aid}").json()
+        cur["settings"]["oauthClient"].update(oauth)
+        cur["credentials"]["oauthClient"]["token_endpoint_auth_method"] = "private_key_jwt"
+        call("PUT", f"/api/v1/apps/{aid}", json={k: cur[k] for k in ("name", "label", "signOnMode",
+                                                                       "credentials", "settings")})
+    else:
+        aid = call("POST", "/api/v1/apps", json=body).json()["id"]
+    cid = call("GET", f"/api/v1/apps/{aid}").json()["credentials"]["oauthClient"]["client_id"]
+    have = {g["scopeId"] for g in call("GET", f"/api/v1/apps/{aid}/grants").json()}
+    for sc in SCOPES:
+        if sc not in have:
+            call("POST", f"/api/v1/apps/{aid}/grants", json={"scopeId": sc, "issuer": BASE})
+    for g in call("GET", f"/api/v1/apps/{aid}/grants").json():
+        if g["scopeId"] not in SCOPES:
+            call("DELETE", f"/api/v1/apps/{aid}/grants/{g['id']}")
+    roles = call("GET", f"/oauth2/v1/clients/{cid}/roles").json()
+    role = next((r for r in roles if r.get("type") == "APP_ADMIN"), None) or \
+        call("POST", f"/oauth2/v1/clients/{cid}/roles", json={"type": "APP_ADMIN"}).json()
+    try:
+        for label in APPS:
+            a = call("GET", f"/api/v1/apps/{app_id(label)}").json()
+            call("PUT", f"/oauth2/v1/clients/{cid}/roles/{role['id']}/targets/catalog/apps/{a['name']}/{a['id']}")
+    except SystemExit:
+        call("DELETE", f"/oauth2/v1/clients/{cid}/roles/{role['id']}")   # never leave an untargeted APP_ADMIN
+        raise
+    print(f"export OKTA_SERVICE_CLIENT_ID={cid}")
+
+
 def teardown() -> None:
+    aid = app_id(SERVICE)
+    if aid:
+        drop(aid)
     for label in APPS:
         aid = app_id(label)
         if aid:
@@ -91,8 +226,21 @@ def teardown() -> None:
         if uid:
             call("DELETE", f"/api/v1/users/{uid}")    # first DELETE deactivates
             call("DELETE", f"/api/v1/users/{uid}")    # second deletes
+    pid = policy_id(SIGNIN)                           # after the apps: a policy in use can't be deleted
+    if pid:
+        call("DELETE", f"/api/v1/policies/{pid}")
+    gid = group_id(SIGNIN)
+    if gid:
+        call("DELETE", f"/api/v1/groups/{gid}")
     print("removed", file=sys.stderr)
 
 
 if __name__ == "__main__":
-    teardown() if "--teardown" in sys.argv else setup()
+    if "--teardown" in sys.argv:
+        teardown()
+    elif "--service-app" in sys.argv:
+        service_app()
+    elif "--signins" in sys.argv:
+        signins()
+    else:
+        setup()

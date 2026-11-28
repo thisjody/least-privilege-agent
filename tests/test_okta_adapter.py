@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -200,6 +200,18 @@ def test_usage_reads_sign_ons_from_the_system_log_across_pages():
     assert sum(1 for _, p in fake.requests if p.startswith("/api/v1/logs")) == 2
 
 
+def test_usage_counts_only_successful_sign_ons():
+    fake, clock = org()
+    fake.sso("00u1", "0oa1", "2026-11-02T10:00:00.000Z")
+    for result in ("FAILURE", "DENY", "CHALLENGE", "UNKNOWN"):
+        fake.sso("00u2", "0oa1", "2026-11-03T10:00:00.000Z", result=result)
+    fake.sso("00u3", "0oa1", "2026-11-03T11:00:00.000Z")
+    del fake.log[-1]["outcome"]                                       # no outcome at all: not evidence of use
+    got = adapter(fake, clock).usage(datetime(2026, 11, 1, tzinfo=timezone.utc),
+                                     datetime(2026, 11, 5, tzinfo=timezone.utc))
+    assert got == [("00u1", "0oa1", date(2026, 11, 2))]
+
+
 def test_a_missing_app_is_an_error_not_an_absent_grant():
     fake, clock = org()
     with pytest.raises(OktaError):
@@ -236,21 +248,205 @@ def test_apply_and_undo_through_okta_with_a_storm_and_a_lost_response(tmp_path):
     assert fake.app_users == before
 
 
+@pytest.mark.parametrize("features,on", [
+    ([], False),
+    (["IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES"], False),          # reads from the app; never pushes
+    (["PUSH_NEW_USERS"], True),
+    (["IMPORT_NEW_USERS", "PUSH_USER_DEACTIVATION"], True),
+    (["REACTIVATE_USERS"], True),
+    (["SOMETHING_NEW"], True),                                        # a feature we don't know: treated as on
+    (None, True),                                                     # no features field at all: unknown, on
+])
+def test_provisioning_is_read_from_the_app_features(features, on):
+    fake, clock = org()
+    fake.set_features("0oa1", features)
+    assert adapter(fake, clock).app_provisioning() == {"0oa1": on}
+
+
+def test_provisioning_that_cannot_be_read_is_on():
+    fake, clock = org()
+    a = OktaAdapter(BASE, TOKEN, apps=["0oa1", "0oa404"], session=adapter(fake, clock)._s, sleep=clock.sleep,
+                    now=clock.now, max_retries=1)
+    fake.set_features("0oa1", [])
+    assert a.app_provisioning() == {"0oa1": False, "0oa404": True}   # a 404 on the app is unknown, so on
+    fake.throttle_next(10)
+    assert a.app_provisioning() == {"0oa1": True, "0oa404": True}    # rate limited past retries: on
+
+
+def test_store_apps_writes_every_configured_app(tmp_path):
+    fake, clock = org()
+    fake.set_features("0oa1", ["PUSH_USER_DEACTIVATION"])
+    eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    with store.tx(eng) as c:
+        adapter(fake, clock).store_apps(c)
+        assert store.provisioning_apps(c) == {"0oa1"}
+
+
+# ---- OAuth service app (client credentials, private_key_jwt) ------------------------------------------------
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+from lpa.adapters.okta import SCOPES, ServiceApp
+
+CLIENT = "0oaservice1"
+
+
+def pem(key) -> str:
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()
+
+
+def oauth_adapter(fake, clock, key=None, scopes=SCOPES, apps=("0oa1",), **kw):
+    key = key or ec.generate_private_key(ec.SECP256R1())
+    fake.register_client(CLIENT, key.public_key(), set(scopes))
+    s = requests.Session()
+    s.mount(BASE, fake)
+    s.mount("https://attacker.example", fake)
+    return OktaAdapter(BASE, service_app=ServiceApp(CLIENT, pem(key)), apps=list(apps), session=s,
+                       sleep=clock.sleep, now=clock.now, **kw)
+
+
+@pytest.mark.parametrize("key", [ec.generate_private_key(ec.SECP256R1()), rsa.generate_private_key(65537, 2048)],
+                         ids=["ES256", "RS256"])
+def test_oauth_assertion_contents(key):
+    fake, clock = org()
+    a = oauth_adapter(fake, clock, key=key)
+    assert len(a.list_grants()) == 7
+    [t] = fake.token_requests
+    c, h = t["claims"], t["header"]
+    assert c["iss"] == c["sub"] == CLIENT and c["aud"] == f"{BASE}/oauth2/v1/token"
+    assert c["iat"] == int(clock.now()) and 0 < c["exp"] - c["iat"] <= 300 and len(c["jti"]) >= 16
+    assert h["alg"] == ("ES256" if isinstance(key, ec.EllipticCurvePrivateKey) else "RS256") and h["kid"]
+    assert set(t["scope"].split()) == set(SCOPES)
+    assert not any(p.startswith("/api") and "SSWS" in p for _, p in fake.requests)
+
+
+def test_oauth_token_is_cached_until_shortly_before_expiry():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    a.list_grants()
+    a.list_grants()
+    assert len(fake.token_requests) == 1
+    clock.sleep(fake.token_ttl - 61)
+    a.list_grants()
+    assert len(fake.token_requests) == 1
+    clock.sleep(30)                                                   # inside the last minute: fetch a new one
+    a.list_grants()
+    assert len(fake.token_requests) == 2
+    assert len({t["claims"]["jti"] for t in fake.token_requests}) == 2
+
+
+def test_oauth_refreshes_once_on_401_and_carries_on():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    a.list_grants()
+    fake.revoke_tokens()                                              # e.g. revoked, or the org's clock disagrees
+    assert len(a.list_grants()) == 7 and len(fake.token_requests) == 2
+
+
+def test_oauth_401_after_a_fresh_token_is_an_error_not_a_loop():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    issue = fake._token
+    fake._token = lambda req: (r := issue(req), fake.revoke_tokens(), r)[-1]   # every token is dead on arrival
+    with pytest.raises(OktaError) as e:
+        a.list_grants()
+    assert e.value.status == 401 and len(fake.token_requests) == 2
+
+
+def test_oauth_scope_not_granted_is_an_error():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock, scopes={"okta.apps.read"})         # the server granted less than we ask for
+    with pytest.raises(OktaError) as e:
+        a.list_grants()
+    assert e.value.code == "invalid_scope"
+
+
+def test_oauth_token_and_assertion_never_leave_the_org():
+    fake, clock = org()
+    fake.next_link_host = "attacker.example"
+    a = oauth_adapter(fake, clock)
+    with pytest.raises(OktaError):
+        a.list_grants()
+    assert set(fake.seen_auth_hosts) == {"fake.okta.test"}
+    fake2, clock2 = org()
+    fake2.token_redirect = "https://attacker.example/oauth2/v1/token"
+    b = oauth_adapter(fake2, clock2)
+    with pytest.raises(OktaError) as e:
+        b.list_grants()
+    assert e.value.status == 302
+    assert set(fake2.hosts) == {"fake.okta.test"}                    # the redirect was not followed
+    assert [p for m, p in fake2.requests if m == "POST"] == ["/oauth2/v1/token"]   # posted once, to the org only
+
+
+@pytest.mark.parametrize("ttl", [0, -5, float("nan"), float("inf")])
+def test_oauth_refuses_a_token_with_an_unusable_lifetime(ttl):
+    fake, clock = org()
+    fake.token_ttl = ttl
+    with pytest.raises(OktaError) as e:
+        oauth_adapter(fake, clock).list_grants()
+    assert "expires_in" in e.value.summary
+
+
+def test_oauth_removes_and_restores_with_the_manage_scope():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    prior = a.remove(g(1))
+    assert prior["present"] and "00u1" not in fake.app_users["0oa1"]
+    a.restore(g(1), prior)
+    assert fake.app_users["0oa1"]["00u1"]["profile"]["seat"] == 1
+
+
+def test_oauth_secrets_not_in_repr_and_from_env_prefers_oauth(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    a = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": pem(key),
+                              "OKTA_API_TOKEN": "ssws-should-not-be-used", "OKTA_APPS": "0oa1"})
+    assert a._service_app is not None and "SSWS" not in str(a._auth)
+    assert "PRIVATE" not in repr(a) and "ssws-should-not-be-used" not in repr(a)
+    f = tmp_path / "k.pem"
+    f.write_text(pem(key))
+    b = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": str(f),
+                              "OKTA_APPS": "0oa1"})
+    assert b._service_app is not None
+    c = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_API_TOKEN": "t", "OKTA_APPS": "0oa1"})
+    assert c._service_app is None
+    with pytest.raises(ValueError) as e:
+        OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_APPS": "0oa1"})
+    assert "OKTA_PRIVATE_KEY" in str(e.value)
+    d = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": "0oadashboard", "OKTA_API_TOKEN": "t",
+                              "OKTA_APPS": "0oa1"})                    # the dashboard's sign-in app is not ours
+    assert d._service_app is None
+    with pytest.raises(ValueError):
+        OktaAdapter(BASE, "t", service_app=ServiceApp(CLIENT, pem(key)))   # one credential, not two
+
+
 # ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------
-live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and os.environ.get("OKTA_API_TOKEN")),
-                          reason="needs OKTA_ORG_URL and OKTA_API_TOKEN")
+# Credentials: OKTA_SERVICE_CLIENT_ID + OKTA_PRIVATE_KEY (the OAuth service app; preferred) or OKTA_API_TOKEN.
+_cred = bool(os.environ.get("OKTA_SERVICE_CLIENT_ID") and os.environ.get("OKTA_PRIVATE_KEY")) or \
+    bool(os.environ.get("OKTA_API_TOKEN"))
+live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and _cred),
+                          reason="needs OKTA_ORG_URL and OKTA_SERVICE_CLIENT_ID + OKTA_PRIVATE_KEY, or OKTA_API_TOKEN")
+
+
+def live_adapter(apps: str) -> OktaAdapter:
+    a = OktaAdapter.from_env({**os.environ, "OKTA_APPS": apps})
+    print("live auth:", repr(a))
+    return a
 
 
 @pytest.mark.live
 @live
 def test_live_reads():
-    env = dict(os.environ)
-    env.setdefault("OKTA_APPS", os.environ.get("OKTA_TEST_APP_ID", "") or "none")
-    a = OktaAdapter(env["OKTA_ORG_URL"], env["OKTA_API_TOKEN"],
-                    apps=[x for x in env["OKTA_APPS"].split(",") if x and x != "none"])
+    apps = os.environ.get("OKTA_APPS") or os.environ.get("OKTA_TEST_APP_ID") or ""
+    if not apps:
+        pytest.skip("needs OKTA_APPS or OKTA_TEST_APP_ID")
+    a = live_adapter(apps)
     assert isinstance(a.list_grants(), list)
     now = datetime.now(timezone.utc)
     assert isinstance(a.usage(now.replace(hour=0, minute=0, second=0, microsecond=0), now), list)
+    prov = a.app_provisioning()
+    print("live provisioning:", prov)
+    assert set(prov) == set(apps.split(","))
 
 
 @pytest.mark.live
@@ -258,7 +454,7 @@ def test_live_reads():
 @pytest.mark.skipif(not (os.environ.get("OKTA_TEST_APP_ID") and os.environ.get("OKTA_TEST_USER_ID")),
                     reason="needs OKTA_TEST_APP_ID and OKTA_TEST_USER_ID (a direct assignment it may remove)")
 def test_live_remove_and_restore_round_trip():
-    a = OktaAdapter(os.environ["OKTA_ORG_URL"], os.environ["OKTA_API_TOKEN"])
+    a = live_adapter(os.environ["OKTA_TEST_APP_ID"])
     gr = Grant("live", os.environ["OKTA_TEST_USER_ID"], os.environ["OKTA_TEST_APP_ID"], "assigned", "read")
     prior = a.snapshot(gr)
     assert prior["present"], "the test user must hold a direct assignment to the test app"
@@ -268,3 +464,23 @@ def test_live_remove_and_restore_round_trip():
     finally:
         a.restore(gr, prior)
     assert a.snapshot(gr) == prior
+
+
+@pytest.mark.live
+@live
+@pytest.mark.skipif(not os.environ.get("OKTA_TEST_SIGNINS"),
+                    reason="needs OKTA_TEST_SIGNINS (from scripts/okta_fixtures.py --signins)")
+def test_live_signins_show_up_as_usage():
+    """Real user.authentication.sso events (made by --signins in the last two days) come back as usage rows."""
+    import time
+    want = {tuple(p.split(":")) for p in os.environ["OKTA_TEST_SIGNINS"].split(",")}
+    a = live_adapter(",".join(sorted({app for _, app in want})))
+    now = datetime.now(timezone.utc)
+    for _ in range(12):                                               # the System Log can lag a minute or two
+        rows = a.usage(now - timedelta(days=2), datetime.now(timezone.utc))
+        if want <= {(u, app) for u, app, _ in rows}:
+            break
+        time.sleep(15)
+    print("live usage rows:", len(rows), "for", len(want), "sign-ins")
+    assert want <= {(u, app) for u, app, _ in rows}
+    assert all(now.date() - timedelta(days=2) <= d <= datetime.now(timezone.utc).date() for _, _, d in rows)

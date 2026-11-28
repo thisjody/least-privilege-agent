@@ -61,7 +61,12 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 
 ## Against a real Okta org and Arcade
 
-- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
+- **Okta:** set `OKTA_ORG_URL` and `OKTA_APPS` (a comma list of app ids), then pass `--org okta` to `auto`, `reconcile` and `serve`.
+  - **Sign in as an OAuth service app** (preferred): an API service app with client credentials and `private_key_jwt`, granted only `okta.apps.manage` and `okta.logs.read`, with the `APP_ADMIN` role scoped to the apps it may change. Set `OKTA_SERVICE_CLIENT_ID` and `OKTA_PRIVATE_KEY` (PEM text, or a path to it). `scripts/okta_fixtures.py --service-app` sets one up in a test org.
+  - Or set `OKTA_API_TOKEN`. An API token carries every right of the admin who made it, so use it only to bootstrap.
+  - **Apps with provisioning on never go automatically.** When Okta pushes changes into an app, removing the assignment can delete the account and its data there, and undo can't restore them. The adapter reads each app's provisioning features, and treats an app it can't read as on. Those classes are always a card, with that warning.
+  - Usage comes from successful single sign-ons in the System Log, which Okta keeps for 90 days.
+  - `scripts/okta_fixtures.py` builds a small `lpa-test-*` world in a test org; `--signins` signs some of its users in, so there is real usage to read; `--teardown` removes all of it.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
   - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
