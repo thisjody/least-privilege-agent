@@ -378,6 +378,15 @@ def test_oauth_token_and_assertion_never_leave_the_org():
     assert [p for m, p in fake2.requests if m == "POST"] == ["/oauth2/v1/token"]   # posted once, to the org only
 
 
+@pytest.mark.parametrize("ttl", [0, -5, float("nan"), float("inf")])
+def test_oauth_refuses_a_token_with_an_unusable_lifetime(ttl):
+    fake, clock = org()
+    fake.token_ttl = ttl
+    with pytest.raises(OktaError) as e:
+        oauth_adapter(fake, clock).list_grants()
+    assert "expires_in" in e.value.summary
+
+
 def test_oauth_removes_and_restores_with_the_manage_scope():
     fake, clock = org()
     a = oauth_adapter(fake, clock)

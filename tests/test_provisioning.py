@@ -101,3 +101,20 @@ def test_the_seeded_world_has_one_provisioning_app_and_it_shows_as_a_card(tmp_pa
                          .where(store.classes.c.provisioning.is_(True))).all()
     assert rows and all(w == decide.PROVISIONING_WARNING for _, w in rows)
     assert json.dumps(sorted(r[0] for r in rows))
+
+
+def test_an_okta_app_with_no_provisioning_record_is_on(eng):
+    """Grants read from Okta (ids okta:<app>:<user>) for an app nobody ran store_apps on: unknown, so on."""
+    with store.tx(eng) as c:
+        store.put_users(c, [User(f"u{i}", "employee", "eng") for i in range(12)] + [User("busy", "employee", "eng")])
+        store.put_grants(c, [Grant(f"okta:0oaZ:u{i}", f"u{i}", "0oaZ", "P", "read", granted_on=OLD) for i in range(12)])
+        store.put_usage(c, [("busy", "0oaZ", TODAY - timedelta(days=200)), ("busy", "0oaZ", TODAY - timedelta(days=1))])
+        store.put_template(c, Template("P", "pat", auto=True, threshold=0.5, ceiling="MED"))
+        for p in rules.candidates(c, today=TODAY):
+            store.put_proposal(c, p, None)
+    [d] = decide.decide(eng, Chain(eng, Signer.generate()), today=TODAY)
+    assert d.replay.n >= decide.MIN_N and d.route == "card" and d.provisioning
+    with store.tx(eng) as c:
+        store.put_app(c, "0oaZ", provisioning=False)                  # read and known off: it may go
+    [d] = decide.decide(eng, Chain(eng, Signer.generate()), today=TODAY)
+    assert d.route == "auto"

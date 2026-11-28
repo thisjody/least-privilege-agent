@@ -203,6 +203,8 @@ class OktaAdapter:
             tok, ttl, kind = b["access_token"], float(b["expires_in"]), b.get("token_type", "Bearer")
         except (ValueError, KeyError, TypeError) as e:
             raise OktaError(r.status_code, "", "the token endpoint's answer had no access token") from e
+        if not 0 < ttl <= 86400:   # refuses NaN, inf, zero and negative: a token we would never refresh
+            raise OktaError(r.status_code, "", "the token endpoint's answer had no usable expires_in")
         if not isinstance(tok, str) or not tok or kind != "Bearer":
             raise OktaError(r.status_code, "", f"unsupported token type {str(kind)[:20]!r} (is DPoP required?)")
         return tok, self._now() + ttl

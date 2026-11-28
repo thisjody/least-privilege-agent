@@ -151,6 +151,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
         grants = {r["id"]: store.row_to_grant(r) for r in c.execute(select(store.grants)).mappings()}
         sev_of: dict[str, Severity] = {}
         pushes = store.provisioning_apps(c)
+        recorded = set(c.execute(select(store.apps.c.id)).scalars())
         pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
             if p.grant_id in grants and p.grant_id not in answered:
@@ -166,7 +167,8 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
             ids = tuple(sorted(groups[key]))
             sev = max((sev_of[i] for i in ids), key=SEVERITY_ORDER.__getitem__)
             r = replay(c, key, today=today)
-            prov = key.app in pushes
+            # an Okta grant (okta:<app>:<user>) whose app was never read (store_apps) is unknown, so on
+            prov = key.app in pushes or (key.app not in recorded and any(i.startswith("okta:") for i in ids))
             rt, why = route(store.get_template(c, key.permset), sev, r, provisioning=prov)
             out.append(DecidedClass(key, sev, ids, r, rt, why, cid, prov))  # type: ignore[arg-type]
     for d in out:

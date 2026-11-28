@@ -77,8 +77,9 @@ classes = Table("classes", meta,
                 Column("provisioning", Boolean, nullable=False, default=False),
                 Column("warning", Text))                      # plain words shown on the card, or null
 
-# Per app: does the source system push deprovisioning into it (Okta provisioning on)? No row = the source can't
-# push (the seed, CloudTrail); the Okta adapter writes a row for every app, and unknown is written as on.
+# Per app: does the source system push deprovisioning into it (Okta provisioning on)? The Okta adapter's store_apps
+# writes a row for every app, unknown as on. No row: off for sources that can't push (the seed, CloudTrail), on for
+# Okta grants (decide).
 apps = Table("apps", meta,
              Column("id", String, primary_key=True),
              Column("provisioning", Boolean, nullable=False))
