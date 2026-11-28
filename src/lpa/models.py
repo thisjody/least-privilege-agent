@@ -94,7 +94,8 @@ class Template:
 
 @dataclass(frozen=True)
 class Replay:
-    """'Would have broken k of n': of n past removals the same rule would have made, k were used again soon after."""
+    """'k of n past cases would have broken'. A past case is one grant at one past monthly cut where the same rule
+    would have removed it (a grant can be a case at several cuts); k of them were used again within the horizon."""
     k: int
     n: int
     days_seen: int                  # how many days of history the replay could see

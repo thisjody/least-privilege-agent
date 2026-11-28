@@ -129,8 +129,8 @@ def test_every_page_renders(as_user, fake_apply):
         assert r.headers["x-frame-options"] == "DENY"
     cards = cl.get("/cards").text
     assert "Remove member access to slack from 12 accounts that haven&#39;t used it in 90 days." in cards
-    assert "0 of 340 would have broken in the last year." in cards
-    assert "2 of 40 would have broken in the last year (5%)." in cards
+    assert "0 of 340 past cases would have broken in the last year." in cards
+    assert "2 of 40 past cases would have broken in the last year (5%)." in cards
     assert "zoom" not in cards                          # auto classes never become cards
     assert "zoom" in cl.get("/applied").text
     assert "all 1 records are signed and in order" in cl.get("/record").text

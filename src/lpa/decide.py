@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection, Engine
 
 from lpa import rules, store
-from lpa.models import SEVERITY_ORDER, ClassKey, DecidedClass, Grant, Replay, Severity, Template
+from lpa.models import SEVERITY_ORDER, ClassKey, DecidedClass, Grant, Replay, Severity, Template, approver_group
 from lpa.receipts import Chain, canonical
 
 SYSTEM = {"user": "system", "agent": "lpa"}
@@ -83,10 +83,11 @@ MIN_N = 10
 def route(t: Template | None, sev: Severity, r: Replay) -> tuple[str, str]:
     """auto iff the template exists, allows auto, severity is within its ceiling and not HIGH, and the replay's
     break rate is within its threshold. Returns (route, one plain sentence why)."""
-    line = f"{r.k} of {r.n} past removals would have broken"
+    line = f"{r.k} of {r.n} past cases would have broken"
     if t is None:
         return "card", "No template for this permission set, so it needs a person."
-    who = f"Needs {t.approver}:"
+    g = approver_group(t.approver)
+    who = f"Needs a member of {g}:" if g else f"Needs {t.approver}:"
     if not t.auto:
         return "card", f"{who} the template does not allow automatic removal. {line}."
     if sev == "HIGH":

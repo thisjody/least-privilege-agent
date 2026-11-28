@@ -98,10 +98,10 @@ def _span(days: int) -> str:
 def replay_line(rp: Replay) -> tuple[str, bool]:
     """The one sentence that says whether history backs this removal, and whether it reads as safe."""
     if rp.n == 0:
-        return (f"No past removals like this in {_span(rp.days_seen)} of history, "
+        return (f"No past cases like this in {_span(rp.days_seen)} of history, "
                 "so there is no evidence yet that it is safe."), False
     pct = f" ({rp.k / rp.n:.0%})" if rp.k else ""
-    return f"{rp.k:,} of {rp.n:,} would have broken in {_span(rp.days_seen)}{pct}.", rp.k == 0
+    return f"{rp.k:,} of {rp.n:,} past cases would have broken in {_span(rp.days_seen)}{pct}.", rp.k == 0
 
 
 def risk_order(cl: dict) -> tuple:

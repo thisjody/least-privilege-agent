@@ -3,7 +3,7 @@
 Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes taking away access nobody uses, and a small system around it that decides what's safe to remove without asking and what needs a person.
 
 - **Grouped.** Proposals come grouped by class: one app, one permission set, one reason (unused, account off, contractor ended).
-- **Replayed.** Each class is replayed against a year of history: *"5 of 14,089 past removals would have broken."*
+- **Replayed.** Each class is replayed against a year of history: *"5 of 14,089 past cases would have broken."* A past case is one grant at one past monthly cut where the same rule would have removed it; it "broke" if the person used the app again within 30 days. Fewer than 10 past cases is never enough to go automatically.
 - **Routed.**
   - A class goes automatically only if its permission set's template allows it, it isn't high-risk, its break rate is inside the template's limit, and there are enough past cases to trust.
   - Everything else is one card for that permission set's approver, riskiest first.
@@ -29,8 +29,8 @@ What one run looks like (today = 2026-11-26, seed 7):
 - **Proposed:** 9,721 grants in 13 classes. The agent's own permission set leaves out netsuite, so its one call there was refused and recorded.
 - **Automatic:** 9 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow.
 - **Cards:** 4, across high, medium and low risk. Two of them stand out:
-  - Seasonal tax-prep access: *"144 of 499 past removals would have broken (28.9%)"*. The replay is what keeps it from going automatically.
-  - Quarterly service jobs: *"5 of 5 would have broken"*.
+  - Seasonal tax-prep access: *"144 of 499 past cases would have broken (28.9%)"*. The replay is what keeps it from going automatically.
+  - Quarterly service jobs: *"5 of 5 past cases would have broken"*.
 
 Then, in the dashboard (http://127.0.0.1:8000):
 1. Approve a card, or approve all but the accounts you uncheck.
@@ -42,6 +42,8 @@ To check a record offline:
 lpa export record.jsonl
 lpa verify record.jsonl record.jsonl.pub.pem
 ```
+
+A signature proves who wrote the record, not that the key holder didn't rewrite it and sign it again. So `lpa anchor <dir or gs://bucket/prefix>` (run it on a schedule) writes the latest record id where the key holder can add but not change or delete: a bucket owned by whoever checks the record, with the writer given only create and read. Then `lpa verify ... --anchors <downloaded anchors>` also fails if any anchored record changed or the record got shorter.
 
 ## Parts
 
@@ -60,7 +62,8 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 
 ## Against a real Okta org and Arcade
 
-- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
+- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`.
+- **Approvers:** a template's approver is one person's Okta login, or `group:<name>` for anyone in that Okta group. The group comes from the ID token's `groups` claim, so give the dashboard's Okta app a groups claim filter that includes it. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
 - **Arcade:** run `lpa hooks` behind HTTPS with `LPA_HOOK_TOKEN`. In the Arcade dashboard, under Contextual Access, create a webhook extension pointing at it, with Bearer auth and every hook set to **Fail closed**.
 - **The agent:** `lpa propose --agent`, with `ANTHROPIC_API_KEY` set.
 
