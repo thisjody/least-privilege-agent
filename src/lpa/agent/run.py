@@ -28,7 +28,7 @@ _SCHEMAS = {"list_grants": {"app": str}, "usage_summary": {"app": str}, "list_gr
 def run(eng: Engine, chain: Chain, *, user: str, today: date, authz: Authorizer | None = None,
         prompt: str = PROMPT) -> str:
     import anyio
-    ctx = Ctx(eng, chain, authz if authz is not None else from_env(), user, today)
+    ctx = Ctx(eng, chain, authz if authz is not None else from_env(eng), user, today)
     return anyio.run(_run, ctx, prompt)
 
 

@@ -7,7 +7,7 @@ Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes 
 - **Routed.**
   - A class goes automatically only if its permission set's template allows it, it isn't high-risk, its break rate is inside the template's limit, and there are enough past cases to trust.
   - Everything else is one card for that permission set's approver, riskiest first.
-- **The agent can't change anything.** It has no tool that removes access. Every call it makes is checked against an OpenFGA policy for a named person, and it fails closed.
+- **The agent can't change anything.** It has no tool that removes access. Every call it makes is checked for a named person: the agent's own permissions in OpenFGA, and the person's access to the app asked of the org (Okta) live, on that same call. Any error is a no.
 - **Everything is on the record.** Every call, decision, approval, change and undo is a signed, hash-chained record that anyone can check offline with the public key. Undo is one click.
   - **The drift guard:** undoing an automatic class turns that template's automatic removal off.
 
@@ -47,7 +47,7 @@ lpa verify record.jsonl record.jsonl.pub.pem
 
 | | |
 |---|---|
-| `policy/` | One OpenFGA model for people's app access and the agent's tool access. The agent's permissions are one more permission set. |
+| `policy/` | The agent's side in one OpenFGA model: which tools the person lets it call, and which tools and apps its own permission set covers. The person's own app access is never copied there; it is asked of the org on every call, so access the org removes is refused on the next call. |
 | `gateway/` | `gate_call()` checks (person, agent, tool, app) and writes the record before answering; any error is a no. `hooks.py` serves it to **Arcade Contextual Access** (`/access`, `/pre`, `/post`), so the same check runs when the tools are called through Arcade. |
 | `agent/` | A Claude Agent SDK agent with four tools written with arcade-mcp: `list_grants`, `usage_summary`, `list_groups`, `propose_cut`. There is no apply tool. |
 | `decide.py` | Grouping, severity, the replay and routing. |
@@ -61,10 +61,12 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 
 ## Against a real Okta org and Arcade
 
-- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`.
+- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
-  - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
+  - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
+- **The person's side:** set `LPA_ORG=okta` (with `OKTA_ORG_URL` and `OKTA_API_TOKEN`) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
+- **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080, loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`.
 - **Arcade:** run `lpa hooks` behind HTTPS with `LPA_HOOK_TOKEN`. In the Arcade dashboard, under Contextual Access, create a webhook extension pointing at it, with Bearer auth and every hook set to **Fail closed**.
 - **The agent:** `lpa propose --agent`, with `ANTHROPIC_API_KEY` set.
 

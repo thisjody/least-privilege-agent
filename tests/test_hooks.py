@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 from lpa import store
 from lpa.gateway import hooks
 from lpa.gateway.hooks import create_app
+from lpa.models import Grant, User
 from lpa.policy.authz import LocalAuthorizer
 from lpa.receipts import Chain, Signer
 
@@ -18,8 +19,17 @@ SCHEMA = yaml.safe_load((Path(hooks.__file__).parent / "schema" / "schema.yaml")
 TOKEN = "s3cret-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 TUPLES = [("user:alice", "can_call", "tool:list_grants"), ("agent:lpa-agent", "can_call", "tool:list_grants"),
-          ("user:alice", "reader", "app:crm"), ("agent:lpa-agent", "reader", "app:crm"),
+          ("agent:lpa-agent", "reader", "app:crm"),
           ("user:alice", "can_call", "tool:propose_cut"), ("agent:lpa-agent", "can_call", "tool:propose_cut")]
+
+
+class Org:
+    """The person's side: alice has access to crm in the org."""
+    def may_use(self, user, app):
+        return (user, app) == ("alice", "crm")
+
+
+ORG = Org()
 
 
 def valid(name: str, obj) -> None:
@@ -41,7 +51,7 @@ class DownChain(Chain):
 def env(tmp_path):
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
     chain = Chain(eng, Signer.generate())
-    return eng, chain, TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES), token=TOKEN))
+    return eng, chain, TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES, ORG), token=TOKEN))
 
 
 def pre_req(tool="ListGrants", kit="Lpa", user="alice", inputs=None, exec_id="exec_1", agent=None):
@@ -85,7 +95,7 @@ def test_auth_required(env, path, headers):
 
 def test_no_token_configured_refuses_everything(tmp_path):
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
-    c = TestClient(create_app(eng, Chain(eng, Signer.generate()), LocalAuthorizer(TUPLES), token=""))
+    c = TestClient(create_app(eng, Chain(eng, Signer.generate()), LocalAuthorizer(TUPLES, ORG), token=""))
     assert c.post("/pre", json=pre_req(), headers={"Authorization": "Bearer "}).status_code == 401
 
 
@@ -141,7 +151,7 @@ def test_pre_fails_closed_when_policy_raises(tmp_path):
 
 def test_pre_and_post_fail_closed_when_the_record_fails(tmp_path):
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
-    c = TestClient(create_app(eng, DownChain(eng, Signer.generate()), LocalAuthorizer(TUPLES), token=TOKEN))
+    c = TestClient(create_app(eng, DownChain(eng, Signer.generate()), LocalAuthorizer(TUPLES, ORG), token=TOKEN))
     for path, req, name in (("/pre", pre_req(), "PreHookResult"), ("/post", post_req(), "PostHookResult")):
         r = c.post(path, json=req, headers=AUTH)
         assert r.json()["code"] == "CHECK_FAILED"
@@ -179,9 +189,9 @@ def test_post_seals_only_an_allowed_call(env):
 def test_retry_allowed_on_record_but_now_revoked_is_denied(tmp_path):
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
     chain = Chain(eng, Signer.generate())
-    ok = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES), token=TOKEN))
+    ok = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES, ORG), token=TOKEN))
     assert ok.post("/pre", json=pre_req(), headers=AUTH).json()["code"] == "OK"
-    revoked = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES[2:]), token=TOKEN))
+    revoked = TestClient(create_app(eng, chain, LocalAuthorizer(TUPLES[2:], ORG), token=TOKEN))
     assert revoked.post("/pre", json=pre_req(), headers=AUTH).json()["code"] == "CHECK_FAILED"
     assert [b["data"]["allowed"] for b in calls(chain)] == [True, False]
     assert ok.post("/post", json=post_req(), headers=AUTH).json()["code"] == "CHECK_FAILED"   # no seal after a refusal
@@ -217,7 +227,12 @@ def test_create_app_from_env(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENFGA_URL", raising=False)
     monkeypatch.setenv("LPA_TUPLES", str(p))
     monkeypatch.setenv("LPA_HOOK_TOKEN", TOKEN)
+    monkeypatch.delenv("LPA_ORG", raising=False)
+    monkeypatch.delenv("OKTA_ORG_URL", raising=False)
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    with store.tx(eng) as conn:      # the fake org in the store is the person's side: alice holds crm
+        store.put_users(conn, [User("alice", "employee", "it")])
+        store.put_grants(conn, [Grant("g1", "alice", "crm", "crm-read", "read")])
     c = TestClient(create_app(eng, Chain(eng, Signer.generate())))
     assert c.post("/pre", json=pre_req(), headers=AUTH).json() == {"code": "OK"}
     monkeypatch.delenv("LPA_TUPLES")

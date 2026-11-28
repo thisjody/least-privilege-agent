@@ -146,7 +146,7 @@ def call(ctx: Ctx, tool: str, **args: Any) -> dict[str, Any]:
 def propose_all(eng: Engine, chain: Chain, *, user: str, today: date,
                 authz: Authorizer | None = None) -> dict[str, int]:
     """propose_cut for every class the rules find, through the same gate, with no model. Returns counts."""
-    ctx = Ctx(eng, chain, authz if authz is not None else from_env(), user, today)
+    ctx = Ctx(eng, chain, authz if authz is not None else from_env(eng), user, today)
     g = store.grants
     with eng.connect() as c:
         props = rules.candidates(c, today=today)
@@ -175,7 +175,7 @@ def _env_ctx(user: str) -> Ctx:
         from lpa.receipts import Signer
         eng = store.connect()
         _live.update(eng=eng, chain=Chain(eng, Signer.load_or_create(os.environ.get("LPA_KEY", "lpa_key.pem"))),
-                     authz=from_env())
+                     authz=from_env(eng))
     return Ctx(_live["eng"], _live["chain"], _live["authz"], user, date.today())
 
 

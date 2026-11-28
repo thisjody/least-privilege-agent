@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from lpa import apply, cli, decide, receipts, seed, store
 from lpa.adapters.fake import FakeOrg
 from lpa.agent import tools
-from lpa.policy.authz import LocalAuthorizer
+from lpa.policy.authz import LocalAuthorizer, StorePeople
 
 TODAY = date(2026, 11, 26)
 
@@ -26,7 +26,8 @@ def world(tmp_path_factory):
     chain = receipts.Chain(eng, receipts.Signer.generate())
     counts = seed.seed(eng, seed=7, today=TODAY, n_grants=12000)
     rows = [r.split() for r in cli.policy_tuples(eng, user="admin", withhold=("netsuite",))]
-    authz = LocalAuthorizer([tuple(r) for r in rows])
+    cli.give_person_access(eng, user="admin", today=TODAY)     # admin's own access, in the fake org
+    authz = LocalAuthorizer([tuple(r) for r in rows], StorePeople(eng))
     return dict(eng=eng, chain=chain, authz=authz, org=FakeOrg(eng), counts=counts, dir=d)
 
 

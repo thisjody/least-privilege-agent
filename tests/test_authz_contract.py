@@ -1,4 +1,5 @@
-"""One table of cases, run against LocalAuthorizer (the fake) and a real OpenFGA server.
+"""One table of cases, run against LocalAuthorizer (the fake) and a real OpenFGA server, for the agent's side; both
+get the same person's side (PEOPLE), as the org would answer it.
 
 The real server: OPENFGA_URL if set (it must accept store creation), else the pinned `openfga` release is downloaded
 (sha256-checked), run with the in-memory datastore, and the model is compiled from model.fga by the pinned `fga` CLI.
@@ -31,12 +32,23 @@ FGA_CLI = ("https://github.com/openfga/cli/releases/download/v0.8.2/fga_0.8.2_li
 TUPLES = [
     ("user:alice", "can_call", "tool:list_grants"), ("agent:lpa-agent", "can_call", "tool:list_grants"),
     ("user:alice", "can_call", "tool:propose_cut"), ("agent:lpa-agent", "can_call", "tool:propose_cut"),
-    ("user:alice", "reader", "app:crm"), ("agent:lpa-agent", "reader", "app:crm"),
-    ("user:bob@example.com", "can_call", "tool:list_grants"), ("user:bob@example.com", "reader", "app:crm"),
-    ("user:alice", "reader", "app:hr.v2"),            # alice reads hr.v2, the agent does not
+    ("agent:lpa-agent", "reader", "app:crm"), ("agent:lpa-agent", "reader", "app:sales"),
+    ("user:bob@example.com", "can_call", "tool:list_grants"),
     ("agent:other", "can_call", "tool:propose_cut"),  # another agent, which alice never allowed
     ("user:carol", "can_call", "tool:apply_cut"), ("agent:lpa-agent", "can_call", "tool:apply_cut"),
 ]
+
+
+
+class People:
+    """The person's side, as the org answers it: alice has crm and hr.v2 (not sales), bob has crm."""
+    HAS = {("alice", "crm"), ("alice", "hr.v2"), ("bob@example.com", "crm")}
+
+    def may_use(self, user: str, app: str) -> bool:
+        return (user, app) in self.HAS
+
+
+PEOPLE = People()
 
 # (user, agent, tool, resource, allowed)
 CASES = [
@@ -44,6 +56,7 @@ CASES = [
     ("alice", "lpa-agent", "list_grants", "crm", True),
     ("alice", "lpa-agent", "propose_cut", "crm", True),
     ("alice", "lpa-agent", "propose_cut", "hr.v2", False),      # agent can't read hr.v2
+    ("alice", "lpa-agent", "propose_cut", "sales", False),      # the agent can, but the org says alice can't
     ("alice", "lpa-agent", "usage_summary", "crm", False),      # no tool grant at all
     ("alice", "other", "propose_cut", "crm", False),            # other agent: no reader, alice didn't allow it
     ("bob@example.com", "lpa-agent", "list_grants", "crm", True),
@@ -58,7 +71,8 @@ CASES = [
     ("alice\n", "lpa-agent", "list_grants", None, False),          # a trailing newline is not alice
 ]
 
-BAD_TUPLES = [("user:alice", "reader", "tool:list_grants"), ("app:crm", "can_call", "tool:x"),
+BAD_TUPLES = [("user:alice", "reader", "app:crm"),          # a person's app access is never a tuple
+              ("user:alice", "reader", "tool:list_grants"), ("app:crm", "can_call", "tool:x"),
               ("user:alice", "owner", "app:crm"), ("user:*", "can_call", "tool:list_grants")]
 
 
@@ -152,13 +166,13 @@ def real(fga_url):
 @pytest.mark.parametrize("case", CASES, ids=[f"{c[0]}-{c[1]}-{c[2]}-{c[3]}" for c in CASES])
 def test_local(case):
     u, a, t, r, want = case
-    assert LocalAuthorizer(TUPLES).check(u, a, t, r).allowed is want
+    assert LocalAuthorizer(TUPLES, PEOPLE).check(u, a, t, r).allowed is want
 
 
 @pytest.mark.parametrize("case", CASES, ids=[f"{c[0]}-{c[1]}-{c[2]}-{c[3]}" for c in CASES])
 def test_openfga(real, case):
     u, a, t, r, want = case
-    assert OpenFGAAuthorizer(*real).check(u, a, t, r).allowed is want
+    assert OpenFGAAuthorizer(*real, people=PEOPLE).check(u, a, t, r).allowed is want
 
 
 @pytest.mark.parametrize("bad", BAD_TUPLES)

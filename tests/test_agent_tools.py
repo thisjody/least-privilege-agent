@@ -15,7 +15,13 @@ from lpa.receipts import Chain, Signer
 
 TODAY = date(2026, 11, 26)
 ALLOW = [(f"{s}", "can_call", f"tool:{t}") for s in ("user:alice", "agent:lpa-agent") for t in tools.TOOLS] + \
-        [(s, "reader", "app:crm") for s in ("user:alice", "agent:lpa-agent")]
+        [("agent:lpa-agent", "reader", "app:crm")]
+
+
+class Org:
+    """The person's side: alice has access to crm in the org."""
+    def may_use(self, user, app):
+        return (user, app) == ("alice", "crm")
 
 
 @pytest.fixture
@@ -39,7 +45,7 @@ def ctx(tmp_path, monkeypatch):
                 and (permset is None or where[p.grant_id][1] == permset)]
 
     monkeypatch.setattr(rules, "candidates", fake)
-    return tools.Ctx(eng, Chain(eng, Signer.generate()), LocalAuthorizer(ALLOW), "alice", TODAY)
+    return tools.Ctx(eng, Chain(eng, Signer.generate()), LocalAuthorizer(ALLOW, Org()), "alice", TODAY)
 
 
 def kinds(ctx):
