@@ -2,7 +2,12 @@
 assignments and the System Log). Mount it on a ``requests.Session`` for the fake org's base URL.
 
 Modelled, because the real service does it and a client must survive it:
-- Auth: ``Authorization: SSWS <token>``; anything else is 401 E0000011.
+- Auth: ``Authorization: SSWS <token>`` (every scope), or ``Bearer <access token>`` from the org authorization
+  server's token endpoint (``POST /oauth2/v1/token``, client credentials with a ``private_key_jwt`` client
+  assertion: signature checked against the registered public key, iss = sub = client id, aud = the token URL,
+  exp in the future and at most 5 minutes after iat, jti never reused). A Bearer token works until it expires
+  (``token_ttl``) or ``revoke_tokens()``, and only for the scopes granted to its client (else 403 E0000006).
+  Anything else is 401 E0000011. ``token_redirect`` makes the token endpoint answer 302 to another host.
 - Rate limits: a per-endpoint-family budget per 60 s window, with ``X-Rate-Limit-*`` headers. Over budget: 429
   E0000047. ``throttle_next(n)`` forces the next n requests to 429.
 - Pagination: ``limit`` (capped at ``max_limit``) and an opaque ``after`` cursor announced in a ``Link`` header.
@@ -15,10 +20,16 @@ Modelled, because the real service does it and a client must survive it:
 """
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 import requests
 from requests.adapters import BaseAdapter
@@ -41,6 +52,7 @@ class FakeClock:
 _ERR = {
     "E0000001": "Api validation failed: {}",
     "E0000007": "Not found: Resource not found: {}",
+    "E0000006": "You do not have permission to perform the requested action",
     "E0000011": "Invalid token provided",
     "E0000022": "The endpoint does not support the provided HTTP method",
     "E0000047": "API call exceeded rate limit due to too many requests.",
@@ -54,6 +66,12 @@ _ROUTES = [
     ("GET", re.compile(r"^/api/v1/logs$"), "logs"),
     ("GET", re.compile(rf"^/api/v1/apps/{_ID}$"), "get_app"),
 ]
+_SCOPE = {"app_users": "okta.apps.read", "get_app_user": "okta.apps.read", "get_app": "okta.apps.read",
+          "assign": "okta.apps.manage", "unassign": "okta.apps.manage", "logs": "okta.logs.read"}
+
+
+def _b64d(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
 class OktaFake(BaseAdapter):
@@ -74,7 +92,20 @@ class OktaFake(BaseAdapter):
         self.events: list[dict] = []
         self.requests: list[tuple[str, str]] = []
         self.seen_auth_hosts: list[str] = []
+        self.hosts: list[str] = []                                 # the host of every request received
         self._seq = 0
+        self.clients: dict[str, tuple[object, set[str]]] = {}    # client id -> (public key, granted scopes)
+        self.tokens: dict[str, tuple[float, set[str]]] = {}      # access token -> (expires at, scopes)
+        self.token_ttl = 3600
+        self.token_requests: list[dict] = []                     # each assertion's header and claims
+        self.token_redirect: str | None = None
+        self._jtis: set[str] = set()
+
+    def register_client(self, client_id: str, public_key, scopes: set[str]) -> None:
+        self.clients[client_id] = (public_key, set(scopes))
+
+    def revoke_tokens(self) -> None:
+        self.tokens.clear()
 
     # ---- seeding ----
     def seed_app_user(self, app: str, uid: str, profile: dict | None = None, scope: str = "USER") -> None:
@@ -123,14 +154,23 @@ class OktaFake(BaseAdapter):
         u = urlsplit(request.url)
         path = u.path
         self.requests.append((request.method, path + (f"?{u.query}" if u.query else "")))
+        self.hosts.append(u.netloc)
         if request.headers.get("Authorization"):
             self.seen_auth_hosts.append(u.netloc)
         if f"{u.scheme}://{u.netloc}" != self.base_url:
             raise requests.exceptions.ConnectionError(f"fake: unknown host {u.netloc}")
-        if request.headers.get("Authorization") != f"SSWS {self.token}":
+        if request.method == "POST" and path == "/oauth2/v1/token":
+            return self._token(request)
+        auth = request.headers.get("Authorization", "")
+        scopes: set[str] | None = None                        # None: SSWS, every scope
+        if auth.startswith("Bearer ") and auth[7:] in self.tokens and self.tokens[auth[7:]][0] > self.clock.now():
+            scopes = self.tokens[auth[7:]][1]
+        elif auth != f"SSWS {self.token}":
             return self._err(request, 401, "E0000011")
         route = next(((name, mt.groups()) for m, rx, name in _ROUTES
                       if (mt := rx.match(path)) and m == request.method), None)
+        if route is not None and scopes is not None and _SCOPE[route[0]] not in scopes:
+            return self._err(request, 403, "E0000006")
         if route is None:
             if any(rx.match(path) for _, rx, _ in _ROUTES):
                 return self._err(request, 405, "E0000022")
@@ -167,6 +207,58 @@ class OktaFake(BaseAdapter):
 
     def close(self) -> None:
         pass
+
+    # ---- the org authorization server's token endpoint ----
+    def _oauth_err(self, req, error: str, desc: str) -> requests.Response:
+        return self._resp(req, 400 if error != "invalid_client" else 401,
+                          {"error": error, "error_description": desc})
+
+    def _token(self, req) -> requests.Response:
+        if self.token_redirect:
+            return self._resp(req, 302, None, {"Location": self.token_redirect})
+        body = req.body.decode() if isinstance(req.body, bytes) else (req.body or "")
+        f = {k: v[-1] for k, v in parse_qs(body).items()}
+        if f.get("grant_type") != "client_credentials":
+            return self._oauth_err(req, "unsupported_grant_type", "grant_type")
+        if f.get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer":
+            return self._oauth_err(req, "invalid_client", "client_assertion_type")
+        try:
+            h64, c64, s64 = f.get("client_assertion", "").split(".")
+            head, claims, sig = json.loads(_b64d(h64)), json.loads(_b64d(c64)), _b64d(s64)
+        except ValueError:
+            return self._oauth_err(req, "invalid_client", "malformed client_assertion")
+        self.token_requests.append({"header": head, "claims": claims, "scope": f.get("scope", "")})
+        cid = claims.get("iss")
+        if cid not in self.clients or claims.get("sub") != cid:
+            return self._oauth_err(req, "invalid_client", "unknown client")
+        key, granted = self.clients[cid]
+        signed = f"{h64}.{c64}".encode()
+        try:
+            if head.get("alg") == "RS256" and isinstance(key, rsa.RSAPublicKey):
+                key.verify(sig, signed, padding.PKCS1v15(), hashes.SHA256())
+            elif head.get("alg") == "ES256" and isinstance(key, ec.EllipticCurvePublicKey) and len(sig) == 64:
+                key.verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
+                           signed, ec.ECDSA(hashes.SHA256()))
+            else:
+                raise InvalidSignature()
+        except InvalidSignature:
+            return self._oauth_err(req, "invalid_client", "bad signature")
+        now = self.clock.now()
+        exp, iat, jti = claims.get("exp"), claims.get("iat"), claims.get("jti")
+        if claims.get("aud") != f"{self.base_url}/oauth2/v1/token":
+            return self._oauth_err(req, "invalid_client", "aud")
+        if not isinstance(exp, (int, float)) or not isinstance(iat, (int, float)) or exp <= now or exp - iat > 300:
+            return self._oauth_err(req, "invalid_client", "exp")
+        if not isinstance(jti, str) or not jti or jti in self._jtis:
+            return self._oauth_err(req, "invalid_client", "jti reused")
+        self._jtis.add(jti)
+        want = set(f.get("scope", "").split())
+        if not want or not want <= granted:
+            return self._oauth_err(req, "invalid_scope", "scope not granted")
+        tok = f"at{self._seq:06d}"
+        self.tokens[tok] = (now + self.token_ttl, want)
+        return self._resp(req, 200, {"token_type": "Bearer", "expires_in": self.token_ttl, "access_token": tok,
+                                     "scope": " ".join(sorted(want))})
 
     def _page(self, req, rl, q, items: list[dict], key: str = "id") -> requests.Response:
         try:

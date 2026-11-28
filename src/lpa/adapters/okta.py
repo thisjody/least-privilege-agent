@@ -1,5 +1,11 @@
 """Adapter over the public Okta Management API: direct app assignments, plus sign-ins from the System Log.
 
+- Auth: an OAuth 2.0 service app (client credentials, ``private_key_jwt``) with only ``SCOPES``, or an SSWS API
+  token as a fallback (an SSWS token carries every right of the admin who made it). The client assertion is a
+  short-lived RS256/ES256 JWT (aud = the org's token URL, a fresh jti each time). The access token is kept until a
+  minute before it expires; a 401 gets one fresh token and one retry. The token request and every API call go only
+  to the org's origin and never follow a redirect.
+
 - A grant is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
   the app user profile's ``role``; its privilege is the profile's ``privilege`` and, when that is missing or
   unknown, ``admin`` (an unknown privilege is treated as the riskiest, so it never goes automatically).
@@ -21,14 +27,21 @@ Error bodies are surfaced as data in ``OktaError``, never acted on.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
 import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from lpa.adapters.base import AdapterError
 from lpa.models import Grant
@@ -41,6 +54,64 @@ SSO = 'eventType eq "user.authentication.sso"'
 # provisioning on: Okta may deactivate or delete the account in the app when the assignment is removed.
 _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "IMPORT_USER_SCHEMA",
                                  "PROFILE_MASTERING"})
+
+
+# The fewest scopes the adapter needs: read apps and app users, assign/unassign app users, read the System Log.
+SCOPES = ("okta.apps.read", "okta.apps.manage", "okta.logs.read")
+
+
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+class ServiceApp:
+    """An Okta API service app's credentials: its client id and private key (PEM text). Signs client assertions."""
+
+    def __init__(self, client_id: str, private_key_pem: str, scopes: tuple[str, ...] = SCOPES) -> None:
+        if not client_id or not private_key_pem:
+            raise ValueError("a client id and a private key are required")
+        key = serialization.load_pem_private_key(private_key_pem.encode(), password=None)
+        if isinstance(key, rsa.RSAPrivateKey):
+            self._alg = "RS256"
+        elif isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+            self._alg = "ES256"
+        else:
+            raise ValueError("the private key must be RSA or EC P-256")
+        self.client_id, self.scopes, self._key = client_id, tuple(scopes), key
+        self.kid = jwk_thumbprint(public_jwk(key.public_key()))
+
+    def __repr__(self) -> str:
+        return f"ServiceApp(client_id={self.client_id!r}, kid={self.kid!r})"
+
+    def assertion(self, aud: str, now: float) -> str:
+        head = {"alg": self._alg, "typ": "JWT", "kid": self.kid}
+        iat = int(now)
+        claims = {"iss": self.client_id, "sub": self.client_id, "aud": aud, "iat": iat, "exp": iat + 300,
+                  "jti": secrets.token_urlsafe(24)}
+        signed = f"{_b64(json.dumps(head).encode())}.{_b64(json.dumps(claims).encode())}".encode()
+        if self._alg == "RS256":
+            sig = self._key.sign(signed, padding.PKCS1v15(), hashes.SHA256())
+        else:
+            r, s_ = decode_dss_signature(self._key.sign(signed, ec.ECDSA(hashes.SHA256())))
+            sig = r.to_bytes(32, "big") + s_.to_bytes(32, "big")
+        return f"{signed.decode()}.{_b64(sig)}"
+
+
+def public_jwk(pub) -> dict:
+    """The public JWK to register on the service app (``scripts/okta_fixtures.py`` does it)."""
+    n = pub.public_numbers()
+    if isinstance(pub, rsa.RSAPublicKey):
+        jwk = {"kty": "RSA", "e": _b64(n.e.to_bytes((n.e.bit_length() + 7) // 8, "big")),
+               "n": _b64(n.n.to_bytes((n.n.bit_length() + 7) // 8, "big"))}
+    else:
+        jwk = {"kty": "EC", "crv": "P-256", "x": _b64(n.x.to_bytes(32, "big")), "y": _b64(n.y.to_bytes(32, "big"))}
+    return jwk
+
+
+def jwk_thumbprint(jwk: dict) -> str:
+    """RFC 7638: the key's id, so the org can match the assertion to the registered key."""
+    req = ("e", "kty", "n") if jwk["kty"] == "RSA" else ("crv", "kty", "x", "y")
+    return _b64(hashlib.sha256(json.dumps({k: jwk[k] for k in req}, separators=(",", ":")).encode()).digest())
 
 
 class OktaError(AdapterError):
@@ -60,17 +131,20 @@ def _id(v: object, what: str) -> str:
 
 
 class OktaAdapter:
-    def __init__(self, base_url: str, token: str, *, apps: Iterable[str] = (), session: requests.Session | None = None,
+    def __init__(self, base_url: str, token: str | None = None, *, service_app: ServiceApp | None = None,
+                 apps: Iterable[str] = (), session: requests.Session | None = None,
                  sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time,
                  max_retries: int = 6, page_limit: int = 200, timeout_s: float = 15.0) -> None:
         u = urlsplit(base_url)
         if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment \
                 or u.path not in ("", "/"):
             raise ValueError("base_url must be a bare https origin, e.g. https://example.okta.com")
-        if not token:
-            raise ValueError("an Okta API token is required")
+        if bool(token) == bool(service_app):
+            raise ValueError("give an OAuth service app or an Okta API token (one, not both)")
         self._origin = f"https://{u.netloc}"
-        self._auth = {"Authorization": f"SSWS {token}", "Accept": "application/json"}
+        self._service_app = service_app
+        self._auth = {"Authorization": f"SSWS {token}"} if token else {}
+        self._access: tuple[str, float] | None = None   # (access token, expires at)
         self._apps = [_id(a, "app id") for a in apps]
         self._s = session or requests.Session()
         self._sleep = sleep
@@ -83,17 +157,52 @@ class OktaAdapter:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None, **kw) -> "OktaAdapter":
-        """Build from OKTA_ORG_URL, OKTA_API_TOKEN and OKTA_APPS (a comma list of app ids)."""
+        """Build from OKTA_ORG_URL, OKTA_APPS (a comma list of app ids) and either OKTA_CLIENT_ID + OKTA_PRIVATE_KEY
+        (an OAuth service app; the key is PEM text or a path to it; preferred) or OKTA_API_TOKEN."""
         env = os.environ if env is None else env
-        names = ("OKTA_ORG_URL", "OKTA_API_TOKEN", "OKTA_APPS")
-        missing = [n for n in names if not (env.get(n) or "").strip()]
+        val = {n: (env.get(n) or "").strip() for n in
+               ("OKTA_ORG_URL", "OKTA_APPS", "OKTA_CLIENT_ID", "OKTA_PRIVATE_KEY", "OKTA_API_TOKEN")}
+        oauth = bool(val["OKTA_CLIENT_ID"] or val["OKTA_PRIVATE_KEY"])
+        cred = ("OKTA_CLIENT_ID", "OKTA_PRIVATE_KEY") if oauth else ("OKTA_API_TOKEN",)
+        missing = [n for n in ("OKTA_ORG_URL", *cred, "OKTA_APPS") if not val[n]]
         if missing:
             raise ValueError(f"set {', '.join(missing)} to connect to Okta")
-        apps = [a.strip() for a in env["OKTA_APPS"].split(",") if a.strip()]
-        return cls(env["OKTA_ORG_URL"].strip(), env["OKTA_API_TOKEN"].strip(), apps=apps, **kw)
+        apps = [a.strip() for a in val["OKTA_APPS"].split(",") if a.strip()]
+        if not oauth:
+            return cls(val["OKTA_ORG_URL"], val["OKTA_API_TOKEN"], apps=apps, **kw)
+        key = val["OKTA_PRIVATE_KEY"]
+        if "-----BEGIN" not in key:
+            with open(key) as f:
+                key = f.read()
+        return cls(val["OKTA_ORG_URL"], service_app=ServiceApp(val["OKTA_CLIENT_ID"], key), apps=apps, **kw)
 
     def __repr__(self) -> str:
-        return f"OktaAdapter(origin={self._origin!r}, apps={self._apps!r})"
+        how = "oauth" if self._service_app else "ssws"
+        return f"OktaAdapter(origin={self._origin!r}, auth={how}, apps={self._apps!r})"
+
+    # ---- auth -----------------------------------------------------------------------------------------------
+    def _headers(self) -> dict[str, str]:
+        if not self._service_app:
+            return {**self._auth, "Accept": "application/json"}
+        if self._access is None or self._now() >= self._access[1] - 60:
+            self._access = self._fetch_token()
+        return {"Authorization": f"Bearer {self._access[0]}", "Accept": "application/json"}
+
+    def _fetch_token(self) -> tuple[str, float]:
+        sa, url = self._service_app, f"{self._origin}/oauth2/v1/token"
+        assert sa is not None
+        r = self._request("POST", url, authed=False, data={
+            "grant_type": "client_credentials", "scope": " ".join(sa.scopes),
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "client_assertion": sa.assertion(url, self._now())})
+        try:
+            b = r.json()
+            tok, ttl, kind = b["access_token"], float(b["expires_in"]), b.get("token_type", "Bearer")
+        except (ValueError, KeyError, TypeError) as e:
+            raise OktaError(r.status_code, "", "the token endpoint's answer had no access token") from e
+        if not isinstance(tok, str) or not tok or kind != "Bearer":
+            raise OktaError(r.status_code, "", f"unsupported token type {str(kind)[:20]!r} (is DPoP required?)")
+        return tok, self._now() + ttl
 
     # ---- HTTP -----------------------------------------------------------------------------------------------
     @staticmethod
@@ -124,7 +233,8 @@ class OktaAdapter:
     def _error(r: requests.Response) -> OktaError:
         try:
             b = r.json()
-            code, summary = str(b.get("errorCode", "")), str(b.get("errorSummary", ""))
+            code = str(b.get("errorCode") or b.get("error") or "")
+            summary = str(b.get("errorSummary") or b.get("error_description") or "")
         except (ValueError, AttributeError):
             code, summary = "", r.text[:300]
         return OktaError(r.status_code, code, summary, r.headers.get("Okta-Request-Id", ""))
@@ -133,16 +243,18 @@ class OktaAdapter:
         self.stats["retried"] += 1
         self._sleep(min(30.0, 0.5 * 2 ** (attempt - 1)))
 
-    def _request(self, method: str, url: str, *, json: dict | None = None,
-                 params: dict | None = None) -> requests.Response:
+    def _request(self, method: str, url: str, *, json: dict | None = None, params: dict | None = None,
+                 data: dict | None = None, authed: bool = True) -> requests.Response:
         family = self._family(method, urlsplit(url).path)
         lost = False
         attempt = 0
+        refreshed = False
         while True:
+            headers = self._headers() if authed else {"Accept": "application/json"}
             self._wait_budget(family)
             self.stats["requests"] += 1
             try:
-                r = self._s.request(method, url, json=json, params=params, headers=self._auth,
+                r = self._s.request(method, url, json=json, params=params, data=data, headers=headers,
                                     timeout=self._timeout, allow_redirects=False)
             except (requests.ConnectionError, requests.Timeout) as e:
                 lost = True
@@ -167,6 +279,9 @@ class OktaAdapter:
                 if attempt > self._max:
                     raise self._error(r)
                 self._backoff(attempt)
+                continue
+            if r.status_code == 401 and authed and self._service_app and not refreshed:
+                refreshed, self._access = True, None   # revoked or expired early: one fresh token, one retry
                 continue
             if r.status_code >= 300:
                 err = self._error(r)

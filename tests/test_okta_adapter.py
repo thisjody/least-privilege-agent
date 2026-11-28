@@ -270,6 +270,131 @@ def test_store_apps_writes_every_configured_app(tmp_path):
         assert store.provisioning_apps(c) == {"0oa1"}
 
 
+# ---- OAuth service app (client credentials, private_key_jwt) ------------------------------------------------
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+from lpa.adapters.okta import SCOPES, ServiceApp
+
+CLIENT = "0oaservice1"
+
+
+def pem(key) -> str:
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()
+
+
+def oauth_adapter(fake, clock, key=None, scopes=SCOPES, apps=("0oa1",), **kw):
+    key = key or ec.generate_private_key(ec.SECP256R1())
+    fake.register_client(CLIENT, key.public_key(), set(scopes))
+    s = requests.Session()
+    s.mount(BASE, fake)
+    s.mount("https://attacker.example", fake)
+    return OktaAdapter(BASE, service_app=ServiceApp(CLIENT, pem(key)), apps=list(apps), session=s,
+                       sleep=clock.sleep, now=clock.now, **kw)
+
+
+@pytest.mark.parametrize("key", [ec.generate_private_key(ec.SECP256R1()), rsa.generate_private_key(65537, 2048)],
+                         ids=["ES256", "RS256"])
+def test_oauth_assertion_contents(key):
+    fake, clock = org()
+    a = oauth_adapter(fake, clock, key=key)
+    assert len(a.list_grants()) == 7
+    [t] = fake.token_requests
+    c, h = t["claims"], t["header"]
+    assert c["iss"] == c["sub"] == CLIENT and c["aud"] == f"{BASE}/oauth2/v1/token"
+    assert c["iat"] == int(clock.now()) and 0 < c["exp"] - c["iat"] <= 300 and len(c["jti"]) >= 16
+    assert h["alg"] == ("ES256" if isinstance(key, ec.EllipticCurvePrivateKey) else "RS256") and h["kid"]
+    assert set(t["scope"].split()) == set(SCOPES)
+    assert not any(p.startswith("/api") and "SSWS" in p for _, p in fake.requests)
+
+
+def test_oauth_token_is_cached_until_shortly_before_expiry():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    a.list_grants()
+    a.list_grants()
+    assert len(fake.token_requests) == 1
+    clock.sleep(fake.token_ttl - 61)
+    a.list_grants()
+    assert len(fake.token_requests) == 1
+    clock.sleep(30)                                                   # inside the last minute: fetch a new one
+    a.list_grants()
+    assert len(fake.token_requests) == 2
+    assert len({t["claims"]["jti"] for t in fake.token_requests}) == 2
+
+
+def test_oauth_refreshes_once_on_401_and_carries_on():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    a.list_grants()
+    fake.revoke_tokens()                                              # e.g. revoked, or the org's clock disagrees
+    assert len(a.list_grants()) == 7 and len(fake.token_requests) == 2
+
+
+def test_oauth_401_after_a_fresh_token_is_an_error_not_a_loop():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    fake.token_ttl = 0                                                # every token is dead on arrival
+    with pytest.raises(OktaError) as e:
+        a.list_grants()
+    assert e.value.status == 401 and len(fake.token_requests) == 2
+
+
+def test_oauth_scope_not_granted_is_an_error():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock, scopes={"okta.apps.read"})         # the server granted less than we ask for
+    with pytest.raises(OktaError) as e:
+        a.list_grants()
+    assert e.value.code == "invalid_scope"
+
+
+def test_oauth_token_and_assertion_never_leave_the_org():
+    fake, clock = org()
+    fake.next_link_host = "attacker.example"
+    a = oauth_adapter(fake, clock)
+    with pytest.raises(OktaError):
+        a.list_grants()
+    assert set(fake.seen_auth_hosts) == {"fake.okta.test"}
+    fake2, clock2 = org()
+    fake2.token_redirect = "https://attacker.example/oauth2/v1/token"
+    b = oauth_adapter(fake2, clock2)
+    with pytest.raises(OktaError) as e:
+        b.list_grants()
+    assert e.value.status == 302
+    assert set(fake2.hosts) == {"fake.okta.test"}                    # the redirect was not followed
+    assert [p for m, p in fake2.requests if m == "POST"] == ["/oauth2/v1/token"]   # posted once, to the org only
+
+
+def test_oauth_removes_and_restores_with_the_manage_scope():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    prior = a.remove(g(1))
+    assert prior["present"] and "00u1" not in fake.app_users["0oa1"]
+    a.restore(g(1), prior)
+    assert fake.app_users["0oa1"]["00u1"]["profile"]["seat"] == 1
+
+
+def test_oauth_secrets_not_in_repr_and_from_env_prefers_oauth(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    a = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": pem(key),
+                              "OKTA_API_TOKEN": "ssws-should-not-be-used", "OKTA_APPS": "0oa1"})
+    assert a._service_app is not None and "SSWS" not in str(a._auth)
+    assert "PRIVATE" not in repr(a) and "ssws-should-not-be-used" not in repr(a)
+    f = tmp_path / "k.pem"
+    f.write_text(pem(key))
+    b = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": str(f),
+                              "OKTA_APPS": "0oa1"})
+    assert b._service_app is not None
+    c = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_API_TOKEN": "t", "OKTA_APPS": "0oa1"})
+    assert c._service_app is None
+    with pytest.raises(ValueError) as e:
+        OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_APPS": "0oa1"})
+    assert "OKTA_PRIVATE_KEY" in str(e.value)
+    with pytest.raises(ValueError):
+        OktaAdapter(BASE, "t", service_app=ServiceApp(CLIENT, pem(key)))   # one credential, not two
+
+
 # ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------
 live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and os.environ.get("OKTA_API_TOKEN")),
                           reason="needs OKTA_ORG_URL and OKTA_API_TOKEN")
