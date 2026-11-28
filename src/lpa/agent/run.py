@@ -1,15 +1,23 @@
 """Run the agent: Claude (Agent SDK) with only the four lpa tools, no built-in tools, acting for one named person.
 
-The model comes from LPA_MODEL (default claude-sonnet-5-5). Tools run in-process through ``tools.call``, so every
-call passes ``gate_call``. Not exercised by the tests (they call the tools directly, with no model).
+Two paths, and the run says which one it took:
+- ``arcade`` (the default; needs ARCADE_API_KEY): each tool the model calls is ``POST /v1/tools/execute`` for
+  ``Lpa.<Tool>`` with ``user_id`` = the person. Arcade runs its Contextual Access hooks (our ``lpa hooks``) and then
+  our tool server (``lpa worker``), so every model-driven call passes Arcade and our check. Arcade's refusals come
+  back to the model as tool errors; Arcade being unreachable is an error, never an empty success.
+- ``direct`` (``--direct``): the tools run in this process through ``tools.call``, so each call still passes
+  ``gate_call``, but Arcade is not involved.
+
+The model comes from LPA_MODEL (default claude-sonnet-5-5).
 """
 from __future__ import annotations
 
 import json
 import os
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 
+import httpx
 from sqlalchemy.engine import Engine
 
 from lpa.agent import tools as lpa_tools
@@ -23,35 +31,92 @@ SYSTEM = ("You review access for {user}. Use only the lpa tools. Propose; never 
           "If a tool says a call was denied, do not retry it.")
 _SCHEMAS = {"list_grants": {"app": str}, "usage_summary": {"app": str}, "list_groups": {"app": str},
             "propose_cut": {"app": str, "permset": str, "reason": str}}
+ARCADE_URL = "https://api.arcade.dev"
+PATHS = {"arcade": "tools via Arcade: Claude -> Arcade tools.execute -> lpa hooks (/pre) -> lpa worker -> lpa hooks (/post)",
+         "direct": "tools in this process (--direct): Claude -> lpa gate -> lpa tools; Arcade is not used"}
+
+
+def arcade_name(tool: str) -> str:
+    """list_grants -> Lpa.ListGrants (the name Arcade gives our tool server's tools)."""
+    return "Lpa." + "".join(w.capitalize() for w in tool.split("_"))
+
+
+class ArcadeTools:
+    """Calls our tools through Arcade's ``tools.execute`` for one person. Returns the tool's value, or
+    ``{"error": ...}`` for anything else: a refusal, an unknown tool, a failed tool, or Arcade not answering."""
+
+    def __init__(self, api_key: str, user: str, *, base_url: str = ARCADE_URL, client: httpx.Client | None = None):
+        if not api_key or not user:
+            raise ValueError("an Arcade API key and a named person are both needed")
+        self.user = user
+        self._http = client or httpx.Client(base_url=base_url, timeout=60)
+        self._auth = {"Authorization": f"Bearer {api_key}"}
+
+    def __call__(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            r = self._http.post("/v1/tools/execute", headers=self._auth,
+                                json={"tool_name": arcade_name(tool), "input": args, "user_id": self.user})
+        except httpx.HTTPError as e:
+            return {"error": f"Arcade could not be reached ({type(e).__name__}), so the call did not run"}
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return {"error": f"Arcade answered {r.status_code} with no readable result, so the call did not run"}
+        if r.status_code != 200:
+            why = ": ".join(str(x) for x in (body.get("name"), body.get("message") or body.get("error")) if x)
+            return {"error": f"Arcade refused the call ({r.status_code}): {why or 'no reason given'}"}
+        out = body.get("output") if isinstance(body.get("output"), dict) else {}
+        err = out.get("error")
+        if body.get("success") is not True or err:
+            msg = err.get("message") if isinstance(err, dict) else None
+            return {"error": f"Arcade refused or failed the call: {msg or body.get('status') or 'no reason given'}"}
+        value = out.get("value")
+        if not isinstance(value, dict):
+            return {"error": "Arcade said the call succeeded but returned no result, so it is treated as failed"}
+        return value
+
+
+def result(out: dict[str, Any]) -> dict[str, Any]:
+    """A tool's answer as the SDK's tool result: a refusal or error is ``is_error``, so the model sees it as one."""
+    return {"content": [{"type": "text", "text": json.dumps(out, default=str)}], "is_error": "denied" in out or "error" in out}
 
 
 def run(eng: Engine, chain: Chain, *, user: str, today: date, authz: Authorizer | None = None,
-        prompt: str = PROMPT) -> str:
+        prompt: str = PROMPT, direct: bool = False) -> tuple[str, str]:
+    """Run the agent for USER. Returns (the path it took, the model's summary)."""
     import anyio
-    ctx = Ctx(eng, chain, authz if authz is not None else from_env(), user, today)
-    return anyio.run(_run, ctx, prompt)
+    if direct:
+        ctx = Ctx(eng, chain, authz if authz is not None else from_env(), user, today)
+        caller: Callable[[str, dict[str, Any]], dict[str, Any]] = lambda tool, args: call(ctx, tool, **args)  # noqa: E731
+        via = "direct"
+    else:
+        key = os.environ.get("ARCADE_API_KEY", "")
+        if not key:
+            raise RuntimeError("ARCADE_API_KEY is not set: set it to run the tools through Arcade, or pass --direct")
+        caller, via = ArcadeTools(key, user), "arcade"
+    return PATHS[via], anyio.run(_run, caller, user, prompt)
 
 
-async def _run(ctx: Ctx, prompt: str) -> str:
+async def _run(caller: Callable[[str, dict[str, Any]], dict[str, Any]], user: str, prompt: str) -> str:
     import anyio
     from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, create_sdk_mcp_server, query, tool
 
     def wrap(name: str):  # noqa: ANN202
         @tool(name, (getattr(lpa_tools, name).__doc__ or name).split("\n")[0], _SCHEMAS[name])
         async def t(args: dict[str, Any]) -> dict[str, Any]:
-            out = await anyio.to_thread.run_sync(lambda: call(ctx, name, **args))
-            return {"content": [{"type": "text", "text": json.dumps(out, default=str)}], "is_error": "denied" in out or "error" in out}
+            return result(await anyio.to_thread.run_sync(lambda: caller(name, dict(args))))
         return t
 
     server = create_sdk_mcp_server("lpa", tools=[wrap(n) for n in TOOLS])
     opts = ClaudeAgentOptions(model=os.environ.get("LPA_MODEL", "claude-sonnet-5-5"),
-                              system_prompt=SYSTEM.format(user=ctx.user), mcp_servers={"lpa": server},
+                              system_prompt=SYSTEM.format(user=user), mcp_servers={"lpa": server},
                               tools=[], allowed_tools=[f"mcp__lpa__{n}" for n in TOOLS], max_turns=60,
                               # no built-in tools, no settings, hooks or MCP servers from disk: only the four lpa tools
                               setting_sources=[], strict_mcp_config=True)
-    result = ""
+    out = ""
     async for msg in query(prompt=prompt, options=opts):
         if isinstance(msg, ResultMessage):
-            result = msg.result or ""
-    return result
-
+            out = msg.result or ""
+    return out
