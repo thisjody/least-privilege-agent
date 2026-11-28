@@ -2,7 +2,8 @@
 
 There is NO apply tool. Removing access happens only in lpa.apply, after a template or a named approver clears it.
 Every tool call goes through ``gateway.core.gate_call`` first (policy check + signed receipt), whether it comes from
-the in-repo runner (agent/run.py), ``propose_all``, or the arcade-mcp server below (``python -m lpa.agent.tools``).
+the runner with --direct (agent/run.py), ``propose_all``, or the tool server Arcade calls (``lpa worker``, below), where
+Arcade has already asked our hooks. ``python -m lpa.agent.tools`` serves the same tools over stdio, for local use.
 """
 import hashlib
 import json

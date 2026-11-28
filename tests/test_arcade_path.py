@@ -136,8 +136,48 @@ def test_wrong_api_key_is_an_error(world):
 def test_run_needs_arcade_or_direct(world, monkeypatch):
     eng, chain, authz = world
     monkeypatch.delenv("ARCADE_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="--direct"):
+    with pytest.raises(run.NotConfigured, match="--direct"):
+        run.run(eng, chain, user="admin", today=TODAY)
+    monkeypatch.setenv("ARCADE_API_KEY", KEY)
+    with pytest.raises(run.NotConfigured, match="policy"):   # a policy here would be ignored on the Arcade path
         run.run(eng, chain, user="admin", today=TODAY, authz=authz)
+
+
+def test_run_picks_its_path_and_says_so(world, monkeypatch):
+    eng, chain, authz = world
+    seen = {}
+
+    async def fake_run(caller, user, prompt):   # stands in for the model: one allowed call, one refused
+        seen["ok"] = caller("list_grants", {"app": "github"})
+        seen["no"] = caller("list_grants", {"app": "netsuite"})
+        return "done"
+    monkeypatch.setattr(run, "_run", fake_run)
+    via, out = run.run(eng, chain, user="admin", today=TODAY, authz=authz, direct=True)
+    assert (via, out) == (run.PATHS["direct"], "done")
+    assert seen["ok"]["app"] == "github" and "denied" in seen["no"]
+    assert [c["data"]["allowed"] for c in calls(chain)] == [True, False]
+    monkeypatch.setenv("ARCADE_API_KEY", KEY)
+    monkeypatch.setattr(run, "ArcadeTools", lambda key, user: (lambda tool, args: {"via": "arcade", "key": key}))
+    via, _ = run.run(eng, chain, user="admin", today=TODAY)
+    assert via == run.PATHS["arcade"] and seen["ok"] == {"via": "arcade", "key": KEY}
+
+
+def test_arcade_client_ignores_proxy_env():
+    assert run.ArcadeTools(KEY, "admin")._http._trust_env is False
+
+
+def test_a_failing_log_line_is_still_a_deny(world, monkeypatch):
+    eng, chain, authz = world
+    from lpa.gateway import hooks as hooks_mod
+
+    def boom(*a, **k):
+        raise RuntimeError("log down")
+    monkeypatch.setattr(hooks_mod.log, "info", boom)
+    c = TestClient(create_app(eng, chain, authz, token=HOOK), raise_server_exceptions=False)
+    r = c.post("/pre", headers={"Authorization": f"Bearer {HOOK}"},
+               json={"execution_id": "e1", "tool": {"name": "ListGrants", "toolkit": "Lpa", "version": "0.1.0"},
+                     "inputs": {"app": "github"}, "context": {"user_id": "admin"}})
+    assert r.status_code == 200 and r.json()["code"] == "CHECK_FAILED"
 
 
 def test_arcade_names():

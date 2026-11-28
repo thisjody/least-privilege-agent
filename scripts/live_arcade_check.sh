@@ -10,10 +10,11 @@ N=${1:-50}
 W=~/arcade-live; R=${LPA_PROJECT:-$HOME/scratch/lpa-test/live}; uv=~/.local/bin/uv
 export LPA_DB="sqlite:///$W/lpa.db" LPA_KEY="$W/lpa_key.pem" LPA_TUPLES="$W/policy.tuples"
 out=$(mktemp -d); fails=0
+( umask 077; printf 'Authorization: Bearer %s\n' "$ARCADE_API_KEY" > "$out/auth" )   # the key stays out of argv
 
 ex() {  # tool app user -> one JSON line: {code, secs, body}
   curl -s -m 30 -o "$out/body" -w '%{http_code} %{time_total}' -X POST https://api.arcade.dev/v1/tools/execute \
-    -H "Authorization: Bearer $ARCADE_API_KEY" -H "Content-Type: application/json" \
+    -H @"$out/auth" -H "Content-Type: application/json" \
     -d "{\"tool_name\":\"$1\",\"input\":{\"app\":\"$2\"},\"user_id\":\"$3\"}" > "$out/meta" || echo "000 0" > "$out/meta"
   python3 - "$out/meta" "$out/body" <<'PY'
 import json, sys
@@ -38,32 +39,43 @@ print(("allowed" if allowed else "refused") + " | " + str(d["code"]) + " | " + s
   if [ "${ok%% *}" = "$2" ]; then echo "PASS $1 | $ok"; else echo "FAIL $1 | expected $2 | $ok"; fails=$((fails+1)); fi
 }
 
-hooks_pids() { pgrep -u "$(id -u)" -f "[l]pa hooks"; }
+hooks_pid() { ss -ltnpH 'sport = :8100' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2; }   # only the one on 8100
+start_hooks() {
+  nohup $uv run --quiet --project $R --extra agent lpa hooks --port 8100 >> $W/hooks.log 2>&1 &
+  for i in $(seq 40); do curl -s -m 2 -o /dev/null http://127.0.0.1:8100/health && return; sleep 1; done
+}
+pre_denials() { grep -c 'hook /pre answered CHECK_FAILED' $W/hooks.log; }
 
 echo "== Arcade lists our tools for admin?"
-n=$(curl -s -m 20 -H "Authorization: Bearer $ARCADE_API_KEY" "https://api.arcade.dev/v1/tools?toolkit=lpa&user_id=admin" |
+n=$(curl -s -m 20 -H @"$out/auth" "https://api.arcade.dev/v1/tools?toolkit=lpa&user_id=admin" |
     python3 -c 'import sys,json; print(len(json.load(sys.stdin).get("items", [])))' 2>/dev/null || echo 0)
 echo "   $n tools"
-if [ "$n" = 0 ]; then echo "STOP: Arcade does not list the lpa tools; the dashboard is not pointed at this server yet"; exit 2; fi
+if [ "$n" = 0 ]; then echo "STOP: Arcade does not list the lpa tools; the dashboard is not pointed at this server yet"; rm -rf "$out"; exit 2; fi
 
 h0=$(wc -l < $W/hooks.log); r0=$(sqlite3 $W/lpa.db "select count(*) from receipts" 2>/dev/null || echo "?")
 echo "== the five seam checks"
 check "1 allowed (admin, github)        " allowed Lpa.ListGrants github admin
+# a refusal only means something once an allowed call has gone all the way through
+if [ "$fails" != 0 ]; then echo "STOP: the allowed call did not go through, so the refusals below would prove nothing"; rm -rf "$out"; exit 1; fi
+d0=$(pre_denials)
 check "2 policy says no (admin, netsuite)" refused Lpa.ListGrants netsuite admin
+if [ "$(pre_denials)" -le "$d0" ]; then echo "FAIL 2 | Arcade refused, but not because our /pre hook said no"; fails=$((fails+1)); fi
 check "3 unknown person (mallory)       " refused Lpa.ListGrants github mallory
-for p in $(hooks_pids); do kill "$p"; done; sleep 2
+trap start_hooks EXIT   # whatever happens next, the hooks come back
+hp=$(hooks_pid); [ -n "$hp" ] && kill "$hp"
+for i in $(seq 20); do curl -s -m 1 -o /dev/null http://127.0.0.1:8100/health || break; sleep 1; done
+if curl -s -m 1 -o /dev/null http://127.0.0.1:8100/health; then echo "FAIL 4 | the hooks did not stop"; fails=$((fails+1)); fi
 check "4 hooks down (admin, github)     " refused Lpa.ListGrants github admin
-nohup $uv run --quiet --project $R --extra agent lpa hooks --port 8100 >> $W/hooks.log 2>&1 &
-for i in $(seq 40); do curl -s -m 2 -o /dev/null http://127.0.0.1:8100/health && break; sleep 1; done
+start_hooks; trap - EXIT
 check "5 hooks back (admin, github)     " allowed Lpa.ListGrants github admin
 
 echo "== timing: $N allowed calls"
 h1=$(wc -l < $W/hooks.log)
 : > "$out/e2e"
 for i in $(seq "$N"); do ex Lpa.ListGrants github admin >> "$out/e2e"; done
-T=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' $W/tun_hooks.log | head -1)
+T=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' $W/tun_hooks.log | tail -1)
 : > "$out/tun"
-for i in $(seq 20); do curl -s -m 10 -o /dev/null -w '%{time_total}\n' "$T/health" >> "$out/tun"; done
+[ -n "$T" ] && for i in $(seq 20); do curl -s -m 10 -o /dev/null -w '%{time_total}\n' "$T/health" >> "$out/tun"; done
 : > "$out/local"
 for i in $(seq 20); do curl -s -m 10 -o /dev/null -w '%{time_total}\n' http://127.0.0.1:8100/health >> "$out/local"; done
 tail -n +$((h1+1)) $W/hooks.log | grep -o 'hook /[a-z]* answered [A-Za-z_]* in [0-9.]* ms' > "$out/hooks"

@@ -28,12 +28,16 @@ from lpa.receipts import Chain
 PROMPT = ("Find access nobody uses. For each app, read its grants, usage and proposal groups, then propose a cut for "
           "each class whose evidence is clear. You cannot remove access; people decide. Finish with a short summary.")
 SYSTEM = ("You review access for {user}. Use only the lpa tools. Propose; never claim anything was removed. "
-          "If a tool says a call was denied, do not retry it.")
+          "If a tool says a call was denied or refused, do not retry it.")
 _SCHEMAS = {"list_grants": {"app": str}, "usage_summary": {"app": str}, "list_groups": {"app": str},
             "propose_cut": {"app": str, "permset": str, "reason": str}}
 ARCADE_URL = "https://api.arcade.dev"
-PATHS = {"arcade": "tools via Arcade: Claude -> Arcade tools.execute -> lpa hooks (/pre) -> lpa worker -> lpa hooks (/post)",
-         "direct": "tools in this process (--direct): Claude -> lpa gate -> lpa tools; Arcade is not used"}
+PATHS = {"arcade": "through Arcade: Arcade checks each tool call with our policy hooks, then runs it on our tool server",
+         "direct": "in this process (--direct): each tool call is checked against our policy here; Arcade is not used"}
+
+
+class NotConfigured(RuntimeError):
+    """The run can't start as asked (no Arcade key, or a policy passed for the Arcade path)."""
 
 
 def arcade_name(tool: str) -> str:
@@ -45,11 +49,12 @@ class ArcadeTools:
     """Calls our tools through Arcade's ``tools.execute`` for one person. Returns the tool's value, or
     ``{"error": ...}`` for anything else: a refusal, an unknown tool, a failed tool, or Arcade not answering."""
 
-    def __init__(self, api_key: str, user: str, *, base_url: str = ARCADE_URL, client: httpx.Client | None = None):
+    def __init__(self, api_key: str, user: str, *, client: httpx.Client | None = None):
         if not api_key or not user:
             raise ValueError("an Arcade API key and a named person are both needed")
         self.user = user
-        self._http = client or httpx.Client(base_url=base_url, timeout=60)
+        # trust_env=False: a proxy variable must not be able to send the key and every call somewhere else
+        self._http = client or httpx.Client(base_url=ARCADE_URL, timeout=60, trust_env=False)
         self._auth = {"Authorization": f"Bearer {api_key}"}
 
     def __call__(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -85,8 +90,13 @@ def result(out: dict[str, Any]) -> dict[str, Any]:
 
 def run(eng: Engine, chain: Chain, *, user: str, today: date, authz: Authorizer | None = None,
         prompt: str = PROMPT, direct: bool = False) -> tuple[str, str]:
-    """Run the agent for USER. Returns (the path it took, the model's summary)."""
+    """Run the agent for USER. Returns (the path it took, the model's summary).
+
+    On the Arcade path the policy and the record live with ``lpa hooks`` and ``lpa worker`` (their LPA_DB and
+    LPA_TUPLES), not with ENG/CHAIN here, so passing ``authz`` without ``direct`` is refused rather than ignored."""
     import anyio
+    if not direct and authz is not None:
+        raise NotConfigured("a policy can only be passed with --direct; through Arcade, the hooks hold the policy")
     if direct:
         ctx = Ctx(eng, chain, authz if authz is not None else from_env(), user, today)
         caller: Callable[[str, dict[str, Any]], dict[str, Any]] = lambda tool, args: call(ctx, tool, **args)  # noqa: E731
@@ -94,7 +104,7 @@ def run(eng: Engine, chain: Chain, *, user: str, today: date, authz: Authorizer 
     else:
         key = os.environ.get("ARCADE_API_KEY", "")
         if not key:
-            raise RuntimeError("ARCADE_API_KEY is not set: set it to run the tools through Arcade, or pass --direct")
+            raise NotConfigured("ARCADE_API_KEY is not set: set it to run the tools through Arcade, or pass --direct")
         caller, via = ArcadeTools(key, user), "arcade"
     return PATHS[via], anyio.run(_run, caller, user, prompt)
 

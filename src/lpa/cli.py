@@ -105,9 +105,9 @@ def propose(db, today, agent, as_user, direct):
         from lpa.agent import run
         try:
             via, summary = run.run(eng, chain, user=as_user, today=_today(today), direct=direct)
-        except RuntimeError as e:
+        except run.NotConfigured as e:
             raise click.ClickException(str(e))
-        click.echo(f"path: {via}")
+        click.echo(f"tools ran {via}")
         click.echo(summary)
         return
     from lpa.agent import tools
@@ -172,9 +172,10 @@ def hooks(db, host, port):
     import logging
     log = logging.getLogger("lpa.hooks")   # one line per hook request, with its time
     log.setLevel(logging.INFO)
-    h = logging.StreamHandler()
-    h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
-    log.addHandler(h)
+    if not log.handlers:
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        log.addHandler(h)
     eng, chain = _ctx(db)
     uvicorn.run(create_app(eng, chain), host=host, port=port)
 

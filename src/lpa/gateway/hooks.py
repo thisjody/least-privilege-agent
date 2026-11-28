@@ -124,11 +124,12 @@ def create_app(eng: Engine, chain: Chain, authz: Authorizer | None = None, *, to
             try:
                 out = await run_in_threadpool(fn, await body(req))
                 resp = JSONResponse(out)
+                log.info("hook %s answered %s in %.2f ms", req.url.path, out.get("code") or next(iter(out), "-"),
+                         (time.perf_counter() - t0) * 1000)
             except Exception as e:  # noqa: BLE001 - any error is a deny
-                log.warning("hook %s denied on error: %r", req.url.path, e)
+                log.warning("hook %s denied on error after %.2f ms: %r", req.url.path,
+                            (time.perf_counter() - t0) * 1000, e)
                 return fail(f"the request could not be checked ({type(e).__name__}), so it is denied")
-            log.info("hook %s answered %s in %.2f ms", req.url.path, out.get("code") or next(iter(out), "-"),
-                     (time.perf_counter() - t0) * 1000)
             return resp
         return handle
 

@@ -61,8 +61,8 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 ## Against a real Okta org and Arcade
 
 - **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
-- **Arcade:** run `lpa hooks` behind HTTPS with `LPA_HOOK_TOKEN`. In the Arcade dashboard, under Contextual Access, create a webhook extension pointing at it, with Bearer auth and every hook set to **Fail closed**.
-- **The agent:** `lpa propose --agent`, with `ANTHROPIC_API_KEY` set.
+- **Arcade:** run `lpa worker` (the tool server, with `ARCADE_WORKER_SECRET`; it answers only Arcade's signed `/worker/*` requests) and `lpa hooks` (with `LPA_HOOK_TOKEN`), each behind HTTPS. In the Arcade dashboard, add the worker as a server, and under Contextual Access create a webhook extension pointing at the hooks, with Bearer auth and every hook set to **Fail closed**. `scripts/live_arcade_check.sh` checks the whole path.
+- **The agent:** `lpa propose --agent`, with `ARCADE_API_KEY` and a Claude credential (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`) set. Every tool call the model makes goes through Arcade, so Arcade's hooks check it before our tool server runs it. `--direct` runs the tools in-process instead, still checked by the same policy, without Arcade.
 
 ## What's guaranteed, and how it's checked
 
