@@ -61,7 +61,7 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 ## Against a real Okta org and Arcade
 
 - **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
-- **The person's side:** set `LPA_ORG=okta` (with `OKTA_ORG_URL` and `OKTA_API_TOKEN`) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login. The default, `LPA_ORG=fake`, asks the local fake org.
+- **The person's side:** set `LPA_ORG=okta` (with `OKTA_ORG_URL` and `OKTA_API_TOKEN`) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
 - **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080, loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`.
 - **Arcade:** run `lpa hooks` behind HTTPS with `LPA_HOOK_TOKEN`. In the Arcade dashboard, under Contextual Access, create a webhook extension pointing at it, with Bearer auth and every hook set to **Fail closed**.
 - **The agent:** `lpa propose --agent`, with `ANTHROPIC_API_KEY` set.

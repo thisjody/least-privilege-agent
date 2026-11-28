@@ -42,8 +42,9 @@ _ID = re.compile(r"[A-Za-z0-9_.@/-]{1,128}")
 # write does.
 SHAPES = frozenset({("user", "can_call", "tool"), ("agent", "can_call", "tool"), ("agent", "reader", "app")})
 
-# Each side's time budget, in seconds, for one call: no request starts once it is spent, and each request's timeout
-# is what is left of it. Together they keep a check inside Arcade's 5 s hook timeout.
+# Each side's time budget, in seconds, for one call: no request starts once it is spent, and each request's timeouts
+# (httpx's connect, read, write and pool, each) are set to what is left of it. Not a hard wall clock: sized so a
+# normal check stays well inside Arcade's 5 s hook timeout, and a slow one fails closed.
 POLICY_TIMEOUT = 2.0
 ORG_TIMEOUT = 2.0
 
@@ -269,8 +270,13 @@ class OktaPeople:
 
 
 def people_from_env(eng: Engine | None = None) -> PersonSource:
-    """LPA_ORG=okta asks Okta (OKTA_ORG_URL, OKTA_API_TOKEN); LPA_ORG=fake (the default) asks the fake org in the store."""
-    org = os.environ.get("LPA_ORG", "fake")
+    """LPA_ORG=okta asks Okta (OKTA_ORG_URL, OKTA_API_TOKEN); LPA_ORG=fake asks the fake org in the store. Unset means
+    fake, unless OKTA_ORG_URL is set: then LPA_ORG must say which, so an Okta deployment never quietly asks a copy."""
+    org = os.environ.get("LPA_ORG")
+    if org is None:
+        if os.environ.get("OKTA_ORG_URL"):
+            raise RuntimeError("OKTA_ORG_URL is set, so set LPA_ORG=okta (or LPA_ORG=fake for the local fake org)")
+        org = "fake"
     if org == "okta":
         return OktaPeople.from_env()
     if org == "fake":

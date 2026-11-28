@@ -84,7 +84,8 @@ def test_give_person_access_is_idempotent_and_never_proposed(world):
     assert people.may_use("admin", "crm") and people.may_use("admin", "hr") and not people.may_use("admin", "x")
     with eng.connect() as c:
         mine = set(c.execute(select(store.grants.c.id).where(store.grants.c.user == "admin")).scalars())
-        assert not mine & {p.grant_id for p in rules.candidates(c, today=TODAY)}
+        for later in (TODAY, date(2027, 11, 26)):          # not today, and not a year on with no use either
+            assert not mine & {p.grant_id for p in rules.candidates(c, today=later)}
 
 
 # ---- order and reasons -----------------------------------------------------------------------------------------
@@ -260,6 +261,11 @@ def test_people_from_env(monkeypatch, tmp_path):
     monkeypatch.setenv("LPA_ORG", "ldap")
     with pytest.raises(RuntimeError):
         az.people_from_env()
+    monkeypatch.delenv("LPA_ORG")                 # an Okta org is configured: the fake org is never a silent default
+    with pytest.raises(RuntimeError):
+        az.people_from_env()
+    monkeypatch.delenv("OKTA_ORG_URL")
+    assert isinstance(az.people_from_env(store.connect(f"sqlite:///{tmp_path}/y.db")), StorePeople)
 
 
 # ---- live: a real Okta org (lpa-test-* fixtures from scripts/okta_fixtures.py) ---------------------------------

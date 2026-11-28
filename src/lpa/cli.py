@@ -79,14 +79,14 @@ def policy_tuples(eng, *, user: str, agent: str = "lpa-agent", withhold: tuple[s
 
 def give_person_access(eng, *, user: str, today: date) -> int:
     """In the fake org only: give USER (the person the agent acts for) their own read access to every app, the way an
-    admin holds it in a real org. Granted today, so it is never itself proposed as unused. Returns grants added."""
+    admin holds it in a real org. USER is not one of the org's reviewed people (no users row), so these grants are
+    never proposed or replayed. An app where USER already has a grant row, present or removed, is left as it is:
+    re-running never undoes a removal the org made. Returns grants added."""
     from sqlalchemy import select
-    from lpa.models import Grant, User
+    from lpa.models import Grant
     g = store.grants
     with store.tx(eng) as c:
         apps = sorted(set(c.execute(select(g.c.app)).scalars()))
-        if c.execute(select(store.users.c.id).where(store.users.c.id == user)).first() is None:
-            store.put_users(c, [User(user, "employee", "it")])
         held = set(c.execute(select(g.c.app).where(g.c.user == user)).scalars())
         new = [Grant(f"own-{user}-{a}", user, a, "reviewer", "read", granted_on=today) for a in apps if a not in held]
         store.put_grants(c, new)
@@ -110,7 +110,7 @@ def policy_init(db, today, org, out, user, withhold):
     click.echo(f"wrote {len(rows)} tuples to {out}")
     if org == "fake":
         n = give_person_access(eng, user=user, today=_today(today))
-        click.echo(f"gave {user} access to {n} apps in the fake org")
+        click.echo(f"gave {user} access to {n} more apps in the fake org")
 
 
 @main.command()

@@ -228,6 +228,7 @@ def test_create_app_from_env(tmp_path, monkeypatch):
     monkeypatch.setenv("LPA_TUPLES", str(p))
     monkeypatch.setenv("LPA_HOOK_TOKEN", TOKEN)
     monkeypatch.delenv("LPA_ORG", raising=False)
+    monkeypatch.delenv("OKTA_ORG_URL", raising=False)
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
     with store.tx(eng) as conn:      # the fake org in the store is the person's side: alice holds crm
         store.put_users(conn, [User("alice", "employee", "it")])
