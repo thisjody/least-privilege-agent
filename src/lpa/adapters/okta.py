@@ -328,13 +328,16 @@ class OktaAdapter:
         return sorted(out, key=lambda g: g.id)
 
     def usage(self, since: datetime, until: datetime) -> list[tuple[str, str, date]]:
-        """(user, app, day) for every single sign-on to a configured app in the System Log window."""
+        """(user, app, day) for every successful single sign-on to a configured app in the System Log window. A
+        failed, denied or challenged sign-on (``outcome.result`` other than SUCCESS) is not use."""
         if since.tzinfo is None or until.tzinfo is None:
             raise ValueError("since and until must carry a timezone")
         events = self._get_all("/api/v1/logs", {"since": since.isoformat(), "until": until.isoformat(),
                                                 "filter": SSO})
         seen: set[tuple[str, str, date]] = set()
         for e in events:
+            if not isinstance(e, dict) or (e.get("outcome") or {}).get("result") != "SUCCESS":
+                continue
             uid = (e.get("actor") or {}).get("id")
             try:
                 day = date.fromisoformat(str(e.get("published", ""))[:10])

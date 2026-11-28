@@ -117,10 +117,11 @@ class OktaFake(BaseAdapter):
         self.app_users.setdefault(app, {})
         self.features[app] = features
 
-    def sso(self, uid: str, app: str, published: str) -> None:
+    def sso(self, uid: str, app: str, published: str, result: str = "SUCCESS") -> None:
         self._seq += 1
         self.log.append({"uuid": f"ev{self._seq:06d}", "eventType": "user.authentication.sso",
                          "published": published, "actor": {"id": uid, "type": "User"},
+                         "outcome": {"result": result, "reason": None if result == "SUCCESS" else "denied"},
                          "target": [{"id": app, "type": "AppInstance"}]})
 
     # ---- faults ----

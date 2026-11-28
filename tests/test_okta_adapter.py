@@ -200,6 +200,18 @@ def test_usage_reads_sign_ons_from_the_system_log_across_pages():
     assert sum(1 for _, p in fake.requests if p.startswith("/api/v1/logs")) == 2
 
 
+def test_usage_counts_only_successful_sign_ons():
+    fake, clock = org()
+    fake.sso("00u1", "0oa1", "2026-11-02T10:00:00.000Z")
+    for result in ("FAILURE", "DENY", "CHALLENGE", "UNKNOWN"):
+        fake.sso("00u2", "0oa1", "2026-11-03T10:00:00.000Z", result=result)
+    fake.sso("00u3", "0oa1", "2026-11-03T11:00:00.000Z")
+    del fake.log[-1]["outcome"]                                       # no outcome at all: not evidence of use
+    got = adapter(fake, clock).usage(datetime(2026, 11, 1, tzinfo=timezone.utc),
+                                     datetime(2026, 11, 5, tzinfo=timezone.utc))
+    assert got == [("00u1", "0oa1", date(2026, 11, 2))]
+
+
 def test_a_missing_app_is_an_error_not_an_absent_grant():
     fake, clock = org()
     with pytest.raises(OktaError):
