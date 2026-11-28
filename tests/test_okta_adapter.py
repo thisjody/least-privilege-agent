@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -454,3 +454,23 @@ def test_live_remove_and_restore_round_trip():
     finally:
         a.restore(gr, prior)
     assert a.snapshot(gr) == prior
+
+
+@pytest.mark.live
+@live
+@pytest.mark.skipif(not os.environ.get("OKTA_TEST_SIGNINS"),
+                    reason="needs OKTA_TEST_SIGNINS (from scripts/okta_fixtures.py --signins)")
+def test_live_signins_show_up_as_usage():
+    """Real user.authentication.sso events (made by --signins in the last two days) come back as usage rows."""
+    import time
+    want = {tuple(p.split(":")) for p in os.environ["OKTA_TEST_SIGNINS"].split(",")}
+    a = live_adapter(",".join(sorted({app for _, app in want})))
+    now = datetime.now(timezone.utc)
+    for _ in range(12):                                               # the System Log can lag a minute or two
+        rows = a.usage(now - timedelta(days=2), datetime.now(timezone.utc))
+        if want <= {(u, app) for u, app, _ in rows}:
+            break
+        time.sleep(15)
+    print("live usage rows:", len(rows), "for", len(want), "sign-ins")
+    assert want <= {(u, app) for u, app, _ in rows}
+    assert all(now.date() - timedelta(days=2) <= d <= datetime.now(timezone.utc).date() for _, _, d in rows)
