@@ -56,8 +56,10 @@ _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "
                                  "PROFILE_MASTERING"})
 
 
-# The fewest scopes the adapter needs: read apps and app users, assign/unassign app users, read the System Log.
-SCOPES = ("okta.apps.read", "okta.apps.manage", "okta.logs.read")
+# The fewest scopes the adapter needs: okta.apps.manage (assign/unassign app users; it also covers reading apps and
+# app users, checked live 11/28) and okta.logs.read (the System Log). The service app's admin role limits which
+# apps it may change.
+SCOPES = ("okta.apps.manage", "okta.logs.read")
 
 
 def _b64(b: bytes) -> str:
@@ -157,13 +159,14 @@ class OktaAdapter:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None, **kw) -> "OktaAdapter":
-        """Build from OKTA_ORG_URL, OKTA_APPS (a comma list of app ids) and either OKTA_CLIENT_ID + OKTA_PRIVATE_KEY
-        (an OAuth service app; the key is PEM text or a path to it; preferred) or OKTA_API_TOKEN."""
+        """Build from OKTA_ORG_URL, OKTA_APPS (a comma list of app ids) and either OKTA_SERVICE_CLIENT_ID +
+        OKTA_PRIVATE_KEY (an OAuth service app; the key is PEM text or a path to it; preferred) or OKTA_API_TOKEN.
+        Not OKTA_CLIENT_ID: that is the dashboard's sign-in app, a different Okta app."""
         env = os.environ if env is None else env
         val = {n: (env.get(n) or "").strip() for n in
-               ("OKTA_ORG_URL", "OKTA_APPS", "OKTA_CLIENT_ID", "OKTA_PRIVATE_KEY", "OKTA_API_TOKEN")}
-        oauth = bool(val["OKTA_CLIENT_ID"] or val["OKTA_PRIVATE_KEY"])
-        cred = ("OKTA_CLIENT_ID", "OKTA_PRIVATE_KEY") if oauth else ("OKTA_API_TOKEN",)
+               ("OKTA_ORG_URL", "OKTA_APPS", "OKTA_SERVICE_CLIENT_ID", "OKTA_PRIVATE_KEY", "OKTA_API_TOKEN")}
+        oauth = bool(val["OKTA_SERVICE_CLIENT_ID"] or val["OKTA_PRIVATE_KEY"])
+        cred = ("OKTA_SERVICE_CLIENT_ID", "OKTA_PRIVATE_KEY") if oauth else ("OKTA_API_TOKEN",)
         missing = [n for n in ("OKTA_ORG_URL", *cred, "OKTA_APPS") if not val[n]]
         if missing:
             raise ValueError(f"set {', '.join(missing)} to connect to Okta")
@@ -174,7 +177,7 @@ class OktaAdapter:
         if "-----BEGIN" not in key:
             with open(key) as f:
                 key = f.read()
-        return cls(val["OKTA_ORG_URL"], service_app=ServiceApp(val["OKTA_CLIENT_ID"], key), apps=apps, **kw)
+        return cls(val["OKTA_ORG_URL"], service_app=ServiceApp(val["OKTA_SERVICE_CLIENT_ID"], key), apps=apps, **kw)
 
     def __repr__(self) -> str:
         how = "oauth" if self._service_app else "ssws"

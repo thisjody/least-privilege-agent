@@ -6,13 +6,24 @@ Idempotent: everything is named lpa-test-*, found by name before it is created. 
 (activate=false), so Okta sends no email. Each app gets two custom app-user attributes, role and privilege, which
 the adapter reads as the grant's permission set and privilege. Prints shell exports: OKTA_APPS, OKTA_TEST_APP_ID,
 OKTA_TEST_USER_ID. Remove everything with --teardown.
+
+    OKTA_PRIVATE_KEY=<path to a PEM key> python scripts/okta_fixtures.py --service-app
+
+creates (or updates) the OAuth API service app lpa-service: client credentials with private_key_jwt, the key's
+public JWK registered (kid = its RFC 7638 thumbprint), exactly the adapter's SCOPES granted, and the admin role
+APP_ADMIN scoped to the lpa-test-* apps only (it can change only those apps; Okta still lets it read other apps).
+Prints export OKTA_SERVICE_CLIENT_ID=... . The SSWS token is the bootstrap here only. --teardown removes the service app too.
 """
 from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from lpa.adapters.okta import SCOPES, public_jwk, jwk_thumbprint  # noqa: E402
 
 BASE = os.environ["OKTA_ORG_URL"].rstrip("/")
 S = requests.Session()
@@ -81,7 +92,49 @@ def setup() -> None:
     print(f"export OKTA_TEST_USER_ID={users['lpa-test-2']}")
 
 
+SERVICE = "lpa-service"
+
+
+def service_app() -> None:
+    from cryptography.hazmat.primitives import serialization
+    key = serialization.load_pem_private_key(Path(os.environ["OKTA_PRIVATE_KEY"]).read_bytes(), password=None)
+    jwk = public_jwk(key.public_key())
+    jwk.update(kid=jwk_thumbprint(jwk), use="sig", alg="ES256" if jwk["kty"] == "EC" else "RS256")
+    oauth = {"application_type": "service", "grant_types": ["client_credentials"], "response_types": ["token"],
+             "jwks": {"keys": [jwk]}, "dpop_bound_access_tokens": False}
+    body = {"name": "oidc_client", "label": SERVICE, "signOnMode": "OPENID_CONNECT",
+            "credentials": {"oauthClient": {"token_endpoint_auth_method": "private_key_jwt"}},
+            "settings": {"oauthClient": oauth}}
+    aid = app_id(SERVICE, kind="OPENID_CONNECT")
+    if aid:
+        cur = call("GET", f"/api/v1/apps/{aid}").json()
+        cur["settings"]["oauthClient"].update(oauth)
+        cur["credentials"]["oauthClient"]["token_endpoint_auth_method"] = "private_key_jwt"
+        call("PUT", f"/api/v1/apps/{aid}", json={k: cur[k] for k in ("name", "label", "signOnMode",
+                                                                       "credentials", "settings")})
+    else:
+        aid = call("POST", "/api/v1/apps", json=body).json()["id"]
+    cid = call("GET", f"/api/v1/apps/{aid}").json()["credentials"]["oauthClient"]["client_id"]
+    have = {g["scopeId"] for g in call("GET", f"/api/v1/apps/{aid}/grants").json()}
+    for sc in SCOPES:
+        if sc not in have:
+            call("POST", f"/api/v1/apps/{aid}/grants", json={"scopeId": sc, "issuer": BASE})
+    for g in call("GET", f"/api/v1/apps/{aid}/grants").json():
+        if g["scopeId"] not in SCOPES:
+            call("DELETE", f"/api/v1/apps/{aid}/grants/{g['id']}")
+    roles = call("GET", f"/oauth2/v1/clients/{cid}/roles").json()
+    role = next((r for r in roles if r.get("type") == "APP_ADMIN"), None) or \
+        call("POST", f"/oauth2/v1/clients/{cid}/roles", json={"type": "APP_ADMIN"}).json()
+    for label in APPS:
+        a = call("GET", f"/api/v1/apps/{app_id(label)}").json()
+        call("PUT", f"/oauth2/v1/clients/{cid}/roles/{role['id']}/targets/catalog/apps/{a['name']}/{a['id']}")
+    print(f"export OKTA_SERVICE_CLIENT_ID={cid}")
+
+
 def teardown() -> None:
+    aid = app_id(SERVICE)
+    if aid:
+        drop(aid)
     for label in APPS:
         aid = app_id(label)
         if aid:
@@ -95,4 +148,9 @@ def teardown() -> None:
 
 
 if __name__ == "__main__":
-    teardown() if "--teardown" in sys.argv else setup()
+    if "--teardown" in sys.argv:
+        teardown()
+    elif "--service-app" in sys.argv:
+        service_app()
+    else:
+        setup()

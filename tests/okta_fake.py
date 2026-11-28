@@ -6,7 +6,8 @@ Modelled, because the real service does it and a client must survive it:
   server's token endpoint (``POST /oauth2/v1/token``, client credentials with a ``private_key_jwt`` client
   assertion: signature checked against the registered public key, iss = sub = client id, aud = the token URL,
   exp in the future and at most 5 minutes after iat, jti never reused). A Bearer token works until it expires
-  (``token_ttl``) or ``revoke_tokens()``, and only for the scopes granted to its client (else 403 E0000006).
+  (``token_ttl``) or ``revoke_tokens()``, and only for the scopes granted to its client (else 403 E0000006); as in
+  Okta, a ``.manage`` scope also allows the matching reads.
   Anything else is 401 E0000011. ``token_redirect`` makes the token endpoint answer 302 to another host.
 - Rate limits: a per-endpoint-family budget per 60 s window, with ``X-Rate-Limit-*`` headers. Over budget: 429
   E0000047. ``throttle_next(n)`` forces the next n requests to 429.
@@ -169,7 +170,8 @@ class OktaFake(BaseAdapter):
             return self._err(request, 401, "E0000011")
         route = next(((name, mt.groups()) for m, rx, name in _ROUTES
                       if (mt := rx.match(path)) and m == request.method), None)
-        if route is not None and scopes is not None and _SCOPE[route[0]] not in scopes:
+        need = _SCOPE[route[0]] if route else ""
+        if route is not None and scopes is not None and not ({need, need.replace(".read", ".manage")} & scopes):
             return self._err(request, 403, "E0000006")
         if route is None:
             if any(rx.match(path) for _, rx, _ in _ROUTES):

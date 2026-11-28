@@ -377,39 +377,54 @@ def test_oauth_removes_and_restores_with_the_manage_scope():
 
 def test_oauth_secrets_not_in_repr_and_from_env_prefers_oauth(tmp_path):
     key = ec.generate_private_key(ec.SECP256R1())
-    a = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": pem(key),
+    a = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": pem(key),
                               "OKTA_API_TOKEN": "ssws-should-not-be-used", "OKTA_APPS": "0oa1"})
     assert a._service_app is not None and "SSWS" not in str(a._auth)
     assert "PRIVATE" not in repr(a) and "ssws-should-not-be-used" not in repr(a)
     f = tmp_path / "k.pem"
     f.write_text(pem(key))
-    b = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": str(f),
+    b = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_PRIVATE_KEY": str(f),
                               "OKTA_APPS": "0oa1"})
     assert b._service_app is not None
     c = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_API_TOKEN": "t", "OKTA_APPS": "0oa1"})
     assert c._service_app is None
     with pytest.raises(ValueError) as e:
-        OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": CLIENT, "OKTA_APPS": "0oa1"})
+        OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_SERVICE_CLIENT_ID": CLIENT, "OKTA_APPS": "0oa1"})
     assert "OKTA_PRIVATE_KEY" in str(e.value)
+    d = OktaAdapter.from_env({"OKTA_ORG_URL": BASE, "OKTA_CLIENT_ID": "0oadashboard", "OKTA_API_TOKEN": "t",
+                              "OKTA_APPS": "0oa1"})                    # the dashboard's sign-in app is not ours
+    assert d._service_app is None
     with pytest.raises(ValueError):
         OktaAdapter(BASE, "t", service_app=ServiceApp(CLIENT, pem(key)))   # one credential, not two
 
 
 # ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------
-live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and os.environ.get("OKTA_API_TOKEN")),
-                          reason="needs OKTA_ORG_URL and OKTA_API_TOKEN")
+# Credentials: OKTA_SERVICE_CLIENT_ID + OKTA_PRIVATE_KEY (the OAuth service app; preferred) or OKTA_API_TOKEN.
+_cred = bool(os.environ.get("OKTA_SERVICE_CLIENT_ID") and os.environ.get("OKTA_PRIVATE_KEY")) or \
+    bool(os.environ.get("OKTA_API_TOKEN"))
+live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and _cred),
+                          reason="needs OKTA_ORG_URL and OKTA_SERVICE_CLIENT_ID + OKTA_PRIVATE_KEY, or OKTA_API_TOKEN")
+
+
+def live_adapter(apps: str) -> OktaAdapter:
+    a = OktaAdapter.from_env({**os.environ, "OKTA_APPS": apps})
+    print("live auth:", repr(a))
+    return a
 
 
 @pytest.mark.live
 @live
 def test_live_reads():
-    env = dict(os.environ)
-    env.setdefault("OKTA_APPS", os.environ.get("OKTA_TEST_APP_ID", "") or "none")
-    a = OktaAdapter(env["OKTA_ORG_URL"], env["OKTA_API_TOKEN"],
-                    apps=[x for x in env["OKTA_APPS"].split(",") if x and x != "none"])
+    apps = os.environ.get("OKTA_APPS") or os.environ.get("OKTA_TEST_APP_ID") or ""
+    if not apps:
+        pytest.skip("needs OKTA_APPS or OKTA_TEST_APP_ID")
+    a = live_adapter(apps)
     assert isinstance(a.list_grants(), list)
     now = datetime.now(timezone.utc)
     assert isinstance(a.usage(now.replace(hour=0, minute=0, second=0, microsecond=0), now), list)
+    prov = a.app_provisioning()
+    print("live provisioning:", prov)
+    assert set(prov) == set(apps.split(","))
 
 
 @pytest.mark.live
@@ -417,7 +432,7 @@ def test_live_reads():
 @pytest.mark.skipif(not (os.environ.get("OKTA_TEST_APP_ID") and os.environ.get("OKTA_TEST_USER_ID")),
                     reason="needs OKTA_TEST_APP_ID and OKTA_TEST_USER_ID (a direct assignment it may remove)")
 def test_live_remove_and_restore_round_trip():
-    a = OktaAdapter(os.environ["OKTA_ORG_URL"], os.environ["OKTA_API_TOKEN"])
+    a = live_adapter(os.environ["OKTA_TEST_APP_ID"])
     gr = Grant("live", os.environ["OKTA_TEST_USER_ID"], os.environ["OKTA_TEST_APP_ID"], "assigned", "read")
     prior = a.snapshot(gr)
     assert prior["present"], "the test user must hold a direct assignment to the test app"
