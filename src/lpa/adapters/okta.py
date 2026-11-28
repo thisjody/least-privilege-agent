@@ -12,7 +12,9 @@
   is reported as our removal, and a first-try 404 as ``already``. A 404 that names the app rather than the app user
   (wrong or deleted app id) is an error, never "absent".
 - Restore re-assigns the app user with its prior profile. Downstream provisioning (an account the app deleted on
-  unassign) is the app's, and is not restored here.
+  unassign) is the app's, and is not restored here. So ``app_provisioning`` reads each app's enabled ``features``
+  and reports provisioning on for any feature that pushes changes into the app, an unknown feature, a missing
+  field, or an app it can't read; decide routes such apps' classes to a card.
 - Pagination follows ``Link: rel="next"`` only to the same origin and path (the token is never sent elsewhere)
   refuses a repeated cursor, and stops on an empty page.
 Error bodies are surfaced as data in ``OktaError``, never acted on.
@@ -34,6 +36,11 @@ from lpa.models import Grant
 _OKTA_ID = re.compile(r"^[A-Za-z0-9]{1,64}$")
 _PRIVILEGES = ("read", "write", "admin")
 SSO = 'eventType eq "user.authentication.sso"'
+# App features that only read from the app (imports). Any other enabled feature (PUSH_NEW_USERS,
+# PUSH_USER_DEACTIVATION, REACTIVATE_USERS, PUSH_PROFILE_UPDATES, GROUP_PUSH, or one we don't know) counts as
+# provisioning on: Okta may deactivate or delete the account in the app when the assignment is removed.
+_READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "IMPORT_USER_SCHEMA",
+                                 "PROFILE_MASTERING"})
 
 
 class OktaError(AdapterError):
@@ -225,6 +232,24 @@ class OktaAdapter:
                         and (not self._apps or aid in self._apps):
                     seen.add((uid, aid, day))
         return sorted(seen)
+
+    def app_provisioning(self) -> dict[str, bool]:
+        """Per configured app: does Okta push lifecycle changes into it? Unknown or unreadable is True."""
+        out: dict[str, bool] = {}
+        for app in self._apps:
+            try:
+                feats = self._request("GET", f"{self._origin}/api/v1/apps/{app}").json().get("features")
+            except (OktaError, ValueError, AttributeError):
+                feats = None
+            out[app] = not (isinstance(feats, list) and all(isinstance(f, str) and f in _READ_ONLY_FEATURES
+                                                             for f in feats))
+        return out
+
+    def store_apps(self, c) -> None:
+        """Write ``app_provisioning`` into ``store.apps``, which decide reads. Run it before decide."""
+        from lpa import store
+        for app, on in self.app_provisioning().items():
+            store.put_app(c, app, provisioning=on)
 
     # ---- one grant ------------------------------------------------------------------------------------------
     @staticmethod

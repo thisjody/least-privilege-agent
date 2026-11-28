@@ -72,7 +72,16 @@ classes = Table("classes", meta,
                 Column("why", Text, nullable=False),
                 Column("state", String, nullable=False, default="pending"),
                 Column("evidence_hash", String, nullable=False),  # what the approver saw; approval binds to it
-                Column("decided_receipt", String))
+                Column("decided_receipt", String),
+                # the app pushes deprovisioning: removing may delete the account there (always a card)
+                Column("provisioning", Boolean, nullable=False, default=False),
+                Column("warning", Text))                      # plain words shown on the card, or null
+
+# Per app: does the source system push deprovisioning into it (Okta provisioning on)? No row = the source can't
+# push (the seed, CloudTrail); the Okta adapter writes a row for every app, and unknown is written as on.
+apps = Table("apps", meta,
+             Column("id", String, primary_key=True),
+             Column("provisioning", Boolean, nullable=False))
 
 receipts = Table("receipts", meta,
                  Column("seq", Integer, primary_key=True, autoincrement=False),
@@ -137,6 +146,15 @@ def put_usage(c: Connection, rows: Iterable[tuple[str, str, date]]) -> None:
     rows = [dict(user=u, app=a, day=d) for u, a, d in rows]
     if rows:
         c.execute(insert(usage), rows)
+
+
+def put_app(c: Connection, app: str, *, provisioning: bool) -> None:
+    c.execute(apps.delete().where(apps.c.id == app))
+    c.execute(insert(apps), [dict(id=app, provisioning=provisioning)])
+
+
+def provisioning_apps(c: Connection) -> set[str]:
+    return {r[0] for r in c.execute(select(apps.c.id).where(apps.c.provisioning.is_(True)))}
 
 
 def put_template(c: Connection, t: Template) -> None:

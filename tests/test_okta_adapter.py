@@ -236,6 +236,40 @@ def test_apply_and_undo_through_okta_with_a_storm_and_a_lost_response(tmp_path):
     assert fake.app_users == before
 
 
+@pytest.mark.parametrize("features,on", [
+    ([], False),
+    (["IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES"], False),          # reads from the app; never pushes
+    (["PUSH_NEW_USERS"], True),
+    (["IMPORT_NEW_USERS", "PUSH_USER_DEACTIVATION"], True),
+    (["REACTIVATE_USERS"], True),
+    (["SOMETHING_NEW"], True),                                        # a feature we don't know: treated as on
+    (None, True),                                                     # no features field at all: unknown, on
+])
+def test_provisioning_is_read_from_the_app_features(features, on):
+    fake, clock = org()
+    fake.set_features("0oa1", features)
+    assert adapter(fake, clock).app_provisioning() == {"0oa1": on}
+
+
+def test_provisioning_that_cannot_be_read_is_on():
+    fake, clock = org()
+    a = OktaAdapter(BASE, TOKEN, apps=["0oa1", "0oa404"], session=adapter(fake, clock)._s, sleep=clock.sleep,
+                    now=clock.now, max_retries=1)
+    fake.set_features("0oa1", [])
+    assert a.app_provisioning() == {"0oa1": False, "0oa404": True}   # a 404 on the app is unknown, so on
+    fake.throttle_next(10)
+    assert a.app_provisioning() == {"0oa1": True, "0oa404": True}    # rate limited past retries: on
+
+
+def test_store_apps_writes_every_configured_app(tmp_path):
+    fake, clock = org()
+    fake.set_features("0oa1", ["PUSH_USER_DEACTIVATION"])
+    eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    with store.tx(eng) as c:
+        adapter(fake, clock).store_apps(c)
+        assert store.provisioning_apps(c) == {"0oa1"}
+
+
 # ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------
 live = pytest.mark.skipif(not (os.environ.get("OKTA_ORG_URL") and os.environ.get("OKTA_API_TOKEN")),
                           reason="needs OKTA_ORG_URL and OKTA_API_TOKEN")

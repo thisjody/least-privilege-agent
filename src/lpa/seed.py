@@ -27,6 +27,8 @@ EMPLOYEE_APPS = (("slack", "slack-member", "read", 1.0, 0.60),
                  ("github", "github-read", "read", 0.4, 0.92),
                  ("salesforce", "sf-read", "read", 0.3, 0.92),
                  ("confluence", "wiki-read", "read", 0.5, 0.92))
+# Apps the identity provider pushes deprovisioning into (unassigning can delete the account there).
+PROVISIONING = ("salesforce",)
 RETURNER = 0.004   # share of employee grants idle for months, then used again (the honest noise in replay)
 
 
@@ -151,6 +153,8 @@ def seed(eng: Engine, *, seed: int = 7, today: date, n_grants: int = 12000, days
         store.put_usage(c, sorted(used))
         for t in tpls:
             store.put_template(c, t)
+        for app in sorted({g.app for g in grants}):   # salesforce pushes deprovisioning: always a card
+            store.put_app(c, app, provisioning=app in PROVISIONING)
     return {"users": len(users), "grants": len(grants), "usage_days": len(used), "templates": len(tpls),
             "departed": sum(1 for u in users if not u.active and u.kind == "employee"),
             "contractors_ended": sum(1 for u in users if not u.active and u.kind == "contractor"),

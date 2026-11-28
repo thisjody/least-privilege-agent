@@ -10,6 +10,8 @@ Modelled, because the real service does it and a client must survive it:
 - Lost responses: ``drop_response(method, path)`` commits server-side, then drops the connection.
   ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted.
 - System Log: ``sso(user, app, published)`` adds a sign-on event; ``events`` records every effective change.
+- App objects: ``GET /api/v1/apps/{id}`` carries ``features``, the app's enabled provisioning features
+  (``set_features(app, [...])``; ``None`` leaves the field out, as an unreadable answer).
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ _ROUTES = [
     ("GET", re.compile(rf"^/api/v1/apps/{_ID}/users/{_ID}$"), "get_app_user"),
     ("DELETE", re.compile(rf"^/api/v1/apps/{_ID}/users/{_ID}$"), "unassign"),
     ("GET", re.compile(r"^/api/v1/logs$"), "logs"),
+    ("GET", re.compile(rf"^/api/v1/apps/{_ID}$"), "get_app"),
 ]
 
 
@@ -61,6 +64,7 @@ class OktaFake(BaseAdapter):
         self.rate_limit, self.page_size, self.max_limit = rate_limit, page_size, max_limit
         self.users: set[str] = set()
         self.app_users: dict[str, dict[str, dict]] = {}
+        self.features: dict[str, list[str] | None] = {}   # app -> its enabled provisioning features (None: absent)
         self.log: list[dict] = []
         self._windows: dict[str, tuple[int, int]] = {}
         self._throttle = 0
@@ -76,6 +80,10 @@ class OktaFake(BaseAdapter):
     def seed_app_user(self, app: str, uid: str, profile: dict | None = None, scope: str = "USER") -> None:
         self.users.add(uid)
         self.app_users.setdefault(app, {})[uid] = {"scope": scope, "profile": copy.deepcopy(profile or {})}
+
+    def set_features(self, app: str, features: list[str] | None) -> None:
+        self.app_users.setdefault(app, {})
+        self.features[app] = features
 
     def sso(self, uid: str, app: str, published: str) -> None:
         self._seq += 1
@@ -218,6 +226,15 @@ class OktaFake(BaseAdapter):
         del self.app_users[app][uid]
         self.events.append({"eventType": "application.user_membership.remove", "app": app, "user": uid})
         return self._resp(req, 204, None, rl)
+
+    def _h_get_app(self, req, rl, q, body, app):
+        if app not in self.app_users:
+            return self._err(req, 404, "E0000007", f"{app} (App)", rl)
+        obj = {"id": app, "status": "ACTIVE", "signOnMode": "AUTO_LOGIN"}
+        f = self.features.get(app, [])
+        if f is not None:
+            obj["features"] = list(f)
+        return self._resp(req, 200, obj, rl)
 
     def _h_logs(self, req, rl, q, body):
         if q.get("filter") != 'eventType eq "user.authentication.sso"':

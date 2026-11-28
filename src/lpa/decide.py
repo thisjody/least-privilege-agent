@@ -1,5 +1,9 @@
 """Severity, replay and routing. Groups the stored proposals into classes and writes one row + one signed
-``decide`` receipt per class. Running it again on the same evidence changes nothing."""
+``decide`` receipt per class. Running it again on the same evidence changes nothing.
+
+A class whose app pushes deprovisioning (``store.apps.provisioning``; Okta provisioning on, or unknown) is always a
+card, whatever its template says: unassigning can delete the account and its data in the app, and undo can't
+bring those back. Its row and receipt carry ``provisioning: true`` and the warning the card shows."""
 from __future__ import annotations
 
 import hashlib
@@ -79,14 +83,20 @@ def _any_in(sorted_days: list[int], lo: int, hi: int) -> bool:
 # Fewer past cases than this is too little history to trust, at any break rate (0 of 3 proves nothing).
 MIN_N = 10
 
+PROVISIONING_WARNING = "Removing this may delete the account in the app; undo can't restore its data."
 
-def route(t: Template | None, sev: Severity, r: Replay) -> tuple[str, str]:
-    """auto iff the template exists, allows auto, severity is within its ceiling and not HIGH, and the replay's
-    break rate is within its threshold. Returns (route, one plain sentence why)."""
+
+def route(t: Template | None, sev: Severity, r: Replay, *, provisioning: bool = False) -> tuple[str, str]:
+    """auto iff the app does not push deprovisioning, the template exists, allows auto, severity is within its
+    ceiling and not HIGH, the replay's break rate is within its threshold, and there are at least MIN_N past cases.
+    Returns (route, one plain sentence why)."""
     line = f"{r.k} of {r.n} past removals would have broken"
     if t is None:
         return "card", "No template for this permission set, so it needs a person."
     who = f"Needs {t.approver}:"
+    if provisioning:
+        return "card", f"{who} removing access to this app may delete the account in it, so it never goes " \
+                       f"automatically. {line}."
     if not t.auto:
         return "card", f"{who} the template does not allow automatic removal. {line}."
     if sev == "HIGH":
@@ -104,9 +114,12 @@ def _pct(x: float) -> str:
     return f"{round(x * 100, 1):g}%"
 
 
-def evidence_hash(key: ClassKey, grant_ids: tuple[str, ...], r: Replay, sev: Severity) -> str:
+def evidence_hash(key: ClassKey, grant_ids: tuple[str, ...], r: Replay, sev: Severity,
+                  provisioning: bool = False) -> str:
     doc = {"key": key.id(), "grant_ids": list(grant_ids), "replay": {"k": r.k, "n": r.n, "days_seen": r.days_seen},
            "severity": sev}
+    if provisioning:   # only when on, so every other class keeps the hash it had
+        doc["provisioning"] = True
     return hashlib.sha256(canonical(doc)).hexdigest()
 
 
@@ -137,6 +150,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
         kinds = dict(c.execute(select(store.users.c.id, store.users.c.kind)).all())
         grants = {r["id"]: store.row_to_grant(r) for r in c.execute(select(store.grants)).mappings()}
         sev_of: dict[str, Severity] = {}
+        pushes = store.provisioning_apps(c)
         pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
             if p.grant_id in grants and p.grant_id not in answered:
@@ -152,8 +166,9 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
             ids = tuple(sorted(groups[key]))
             sev = max((sev_of[i] for i in ids), key=SEVERITY_ORDER.__getitem__)
             r = replay(c, key, today=today)
-            rt, why = route(store.get_template(c, key.permset), sev, r)
-            out.append(DecidedClass(key, sev, ids, r, rt, why, cid))  # type: ignore[arg-type]
+            prov = key.app in pushes
+            rt, why = route(store.get_template(c, key.permset), sev, r, provisioning=prov)
+            out.append(DecidedClass(key, sev, ids, r, rt, why, cid, prov))  # type: ignore[arg-type]
     for d in out:
         _write(eng, chain, d)
     for cid in sorted(set(states) - final):
@@ -163,7 +178,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
 
 
 def _write(eng: Engine, chain: Chain, d: DecidedClass) -> None:
-    cid, h = d.cid or d.key.id(), evidence_hash(d.key, d.grant_ids, d.replay, d.severity)
+    cid, h = d.cid or d.key.id(), evidence_hash(d.key, d.grant_ids, d.replay, d.severity, d.provisioning)
     cl = store.classes
     with eng.begin() as c:
         prior = c.execute(select(cl.c.evidence_hash, cl.c.state, cl.c.route, cl.c.why)
@@ -172,12 +187,15 @@ def _write(eng: Engine, chain: Chain, d: DecidedClass) -> None:
             return
         data = {"route": d.route, "severity": d.severity, "grants": len(d.grant_ids), "k": d.replay.k,
                 "n": d.replay.n, "days_seen": d.replay.days_seen, "evidence_hash": h, "why": d.why}
+        if d.provisioning:
+            data.update(provisioning=True, warning=PROVISIONING_WARNING)
         # one receipt per (class, evidence, decision): a template change on the same evidence is a new decision
         idem = "decide:" + hashlib.sha256(canonical({"class": cid, **data})).hexdigest()
         rec = chain.append("decide", actor=SYSTEM, subject=cid, idem=idem, conn=c, data=data)
         row = dict(severity=d.severity, grant_ids=json.dumps(list(d.grant_ids)), replay_k=d.replay.k,
                    replay_n=d.replay.n, days_seen=d.replay.days_seen, route=d.route, why=d.why, state="pending",
-                   evidence_hash=h, decided_receipt=rec["id"])
+                   evidence_hash=h, decided_receipt=rec["id"], provisioning=d.provisioning,
+                   warning=PROVISIONING_WARNING if d.provisioning else None)
         if prior is None:
             c.execute(cl.insert().values(id=cid, **row))
         else:

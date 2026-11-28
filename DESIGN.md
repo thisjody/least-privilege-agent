@@ -61,7 +61,7 @@ src/lpa/
 - `decide.decide(eng, chain, *, today) -> list[DecidedClass]`.
   - It groups `store.proposals` by ClassKey.
   - Class severity is the max over its grants.
-  - Route: `auto` iff the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, and `replay.rate <= template.threshold`. Otherwise `card`.
+  - Route: `auto` iff the app does not push deprovisioning (`store.apps.provisioning`), the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, `replay.rate <= template.threshold`, and `replay.n >= MIN_N`. Otherwise `card`. A provisioning class's row and receipt carry `provisioning: true` and the card's warning, and `provisioning` enters its `evidence_hash`.
   - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
   - It is idempotent per (class id, evidence_hash).
 - The CloudTrail importer is ported from `ok2:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
