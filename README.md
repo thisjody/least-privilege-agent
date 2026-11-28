@@ -27,10 +27,11 @@ The org it seeds is synthetic, at the scale of a mid-size company: 4,490 people 
 
 What one run looks like (today = 2026-11-26, seed 7):
 - **Proposed:** 9,721 grants in 13 classes. The agent's own permission set leaves out netsuite, so its one call there was refused and recorded.
-- **Automatic:** 9 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow.
-- **Cards:** 4, across high, medium and low risk. Two of them stand out:
+- **Automatic:** 8 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow.
+- **Cards:** 5, across high, medium and low risk. Three of them stand out:
   - Seasonal tax-prep access: *"144 of 499 past cases would have broken (28.9%)"*. The replay is what keeps it from going automatically.
   - Quarterly service jobs: *"5 of 5 past cases would have broken"*.
+  - Salesforce read access: *"6 of 8,495 past cases would have broken"*, inside the limit, but Salesforce has provisioning on, so removing the assignment could delete the account there. It never goes automatically, and the card says why.
 
 Then, in the dashboard (http://127.0.0.1:8000):
 1. Approve a card, or approve all but the accounts you uncheck.
