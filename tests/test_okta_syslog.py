@@ -75,7 +75,7 @@ def test_export_maps_exactly_and_counts_every_skip(eng, chain, tmp_path):
         sso("00u5", ago(5), app=OTHER),                            # an app we don't watch
         {**sso("00u6", ago(5)), "actor": {"id": "../../etc", "type": "User"}},
         {**sso("00u7", ago(5)), "published": "yesterday"},
-        {**sso("00u8", ago(5)), "published": f"{TODAY + timedelta(days=3)}T00:00:00.000Z"},
+        {**sso("00u8", ago(5)), "published": f"{TODAY}T00:00:01.000Z"},           # today is not over yet
         {**sso("00u9", ago(5)), "target": "0oa1"},
         {**sso("00u10", ago(5)), "target": [{"id": APP, "type": "AppUser"}]},   # only an AppInstance names the app
         ["not", "an", "event"],
@@ -87,7 +87,7 @@ def test_export_maps_exactly_and_counts_every_skip(eng, chain, tmp_path):
     assert got["longest_gap_days"] == 189
     assert got["skipped_by_reason"] == {"actor_bad": 1, "app_not_watched": 3, "not_an_event": 3, "not_json": 1,
                                         "not_success": 1, "other_event_type": 1, "published_bad": 1,
-                                        "published_in_future": 1}
+                                        "not_a_whole_day": 1}
     [rec] = import_receipts(chain)
     data = rec["body"]["data"]
     assert data["rows_written"] == 2 and data["apps"] == [APP]
@@ -125,6 +125,17 @@ def test_reads_arrays_gzip_directories_and_keeps_the_readable_part_of_a_cut_gzip
     users = {u for u, _, _ in usage_rows(eng)}
     assert {"00u1", "00u2", "00u3", "00u4", "00u5"} <= users
     assert got["files"] == 4 and got["skipped_by_reason"].get("file_unreadable") == 1
+
+
+def test_byte_order_marks_arrays_per_line_and_a_space_before_the_time(eng, chain, tmp_path):
+    a, b = sso("00u1", ago(30)), sso("00u2", ago(20))
+    (tmp_path / "bom.json").write_bytes(b"\xef\xbb\xbf" + json.dumps([a], indent=2).encode())
+    (tmp_path / "batches.jsonl").write_text(json.dumps([a, b]) + "\n" + json.dumps([b]) + "\n")
+    (tmp_path / "space.jsonl").write_text(json.dumps({**sso("00u3", ago(10)),
+                                                      "published": f"{ago(10)} 10:00:00.000Z"}) + "\n")
+    got = import_files(eng, chain, tmp_path, apps=[APP], today=TODAY)
+    assert got["skipped"] == 0 and got["events_read"] == 5
+    assert usage_rows(eng) == [("00u1", APP, ago(30)), ("00u2", APP, ago(20)), ("00u3", APP, ago(10))]
 
 
 def test_refuses_nothing_to_import(eng, chain, tmp_path):
@@ -168,25 +179,39 @@ def log_reads(fake):
     return [parse_qs(urlsplit(p).query) for _, p in fake.requests if p.startswith("/api/v1/logs")]
 
 
-def test_collector_reads_90_days_first_then_from_the_cursor(eng, chain):
+def midnight(d: date) -> datetime:
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+
+
+def test_collector_reads_90_days_first_then_from_the_cursor_whole_days_only(eng, chain):
     fake, a = fake_org()
     add_sso(fake, "00u1", ago(120))                    # past what Okta keeps
     add_sso(fake, "00u1", ago(80))
     add_sso(fake, "00u2", ago(1))
+    add_sso(fake, "00u4", TODAY)                       # 10:00 today: the day isn't over at NOW (12:00)
     first = collect(eng, chain, a, now=NOW)
-    assert log_reads(fake)[0]["since"] == [(NOW - timedelta(days=90)).isoformat()]
+    q = log_reads(fake)[0]
+    assert q["since"] == [midnight(ago(89)).isoformat()] and q["until"] == [midnight(TODAY).isoformat()]
     assert first["rows_written"] == 2 and usage_rows(eng) == [("00u1", APP, ago(80)), ("00u2", APP, ago(1))]
     with eng.connect() as c:
-        assert cursor(c) == NOW
+        assert cursor(c) == midnight(TODAY)
     later = NOW + timedelta(days=1)
-    add_sso(fake, "00u3", TODAY + timedelta(days=1))
-    fake.log[-1]["published"] = (NOW + timedelta(hours=2)).isoformat().replace("+00:00", ".000Z")
+    add_sso(fake, "00u3", TODAY)
     second = collect(eng, chain, a, now=later)
-    assert log_reads(fake)[-1]["since"] == [(NOW - okta_syslog.OVERLAP).isoformat()]
-    assert second["rows_written"] == 1 and second["rows_seen"] == 1
+    assert log_reads(fake)[-1]["since"] == [(midnight(TODAY) - okta_syslog.OVERLAP).isoformat()]
+    assert second["rows_seen"] == 3 and second["rows_written"] == 2   # re-reads yesterday, writes today's two
     again = collect(eng, chain, a, now=later)          # twice: same rows, nothing new
-    assert again["rows_written"] == 0 and len(usage_rows(eng)) == 3
+    assert again["rows_written"] == 0 and len(usage_rows(eng)) == 4
     assert verify(chain.all(), load_public_key(chain.signer.public_pem())) == []
+
+
+def test_a_hole_between_the_archive_and_the_live_log_is_reported(eng, chain, tmp_path):
+    fake, a = fake_org()
+    add_sso(fake, "00u1", ago(5))
+    import_files(eng, chain, jsonl(tmp_path / "old.jsonl", [sso("00u1", ago(d)) for d in range(300, 180, -1)]),
+                 apps=[APP], today=TODAY)
+    got = collect(eng, chain, a, now=NOW)
+    assert got["longest_gap_days"] == 181 - 5 - 1   # days 180..6 ago have no row from any source
 
 
 def test_collector_killed_midway_keeps_the_old_cursor_and_the_rerun_finishes(eng, chain, monkeypatch):
@@ -213,7 +238,7 @@ def test_collector_error_moves_nothing(eng, chain):
     with pytest.raises(OktaError):
         collect(eng, chain, a, now=NOW + timedelta(days=1))
     with eng.connect() as c:
-        assert cursor(c) == NOW
+        assert cursor(c) == midnight(TODAY)
 
 
 # ---- (c) why it matters: the year makes past cases possible ---------------------------------------------------
@@ -270,6 +295,9 @@ def test_import_command(tmp_path, monkeypatch):
     monkeypatch.delenv("OKTA_APPS")
     res = CliRunner().invoke(cli.main, ["import-okta-log", "--db", db, str(f)])
     assert res.exit_code != 0 and "OKTA_APPS" in res.output
+    monkeypatch.delenv("OKTA_API_TOKEN", raising=False)
+    res = CliRunner().invoke(cli.main, ["collect-okta-log", "--db", db])
+    assert res.exit_code == 1 and "nothing was written" in res.output and "Traceback" not in res.output
 
 
 @pytest.mark.live

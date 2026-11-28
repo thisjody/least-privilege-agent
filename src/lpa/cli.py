@@ -87,8 +87,12 @@ def collect_okta_log(db):
     run; the first run reads the 90 days Okta keeps. Run it daily so history grows past 90 days."""
     from lpa.adapters.okta import OktaAdapter
     from lpa.importers import okta_syslog
+    from lpa.adapters.base import AdapterError
     eng, chain = _ctx(db)
-    click.echo(json.dumps(okta_syslog.collect(eng, chain, OktaAdapter.from_env())))
+    try:
+        click.echo(json.dumps(okta_syslog.collect(eng, chain, OktaAdapter.from_env())))
+    except (ValueError, AdapterError) as e:
+        raise click.ClickException(f"{e} (nothing was written; the next run reads the same span)") from e
 
 
 def policy_tuples(eng, *, user: str, agent: str = "lpa-agent", withhold: tuple[str, ...] = ()) -> list[str]:

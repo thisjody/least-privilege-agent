@@ -5,21 +5,24 @@ keeps it: log streaming or a SIEM export (S3, Splunk, Datadog, ...). Those store
 JSON LogEvent that ``GET /api/v1/logs`` returns.
 
 **import_files** reads such exports: JSON Lines (one event per line), a JSON array file, or either gzipped.
-- **Kept:** ``eventType == "user.authentication.sso"`` with ``outcome.result == "SUCCESS"``, a ``published`` time
-  that is not in the future, an actor with an Okta id, and a ``target[]`` entry of type ``AppInstance`` whose id
+- **Kept:** ``eventType == "user.authentication.sso"`` with ``outcome.result == "SUCCESS"``, a ``published`` day
+  before today (today is not over yet, so it is never written as a whole day), an actor with an Okta id, and a ``target[]`` entry of type ``AppInstance`` whose id
   is one of the watched apps. Everything else is counted by reason and skipped; a malformed line never stops the
   import, and an event's text is only ever read as data.
-- **Mapping** is the Okta adapter's: person = ``actor.id``, app = the AppInstance id, day = the UTC date of
-  ``published``. So imported rows join the grants the adapter reads (``okta:<app>:<person>``).
+- **Mapping** is the Okta adapter's: person = ``actor.id``, app = the AppInstance id, day = the date part of
+  ``published`` (Okta writes it in UTC). So imported rows join the grants the adapter reads (``okta:<app>:<person>``).
 - **Idempotent:** rows that already exist are left alone, so re-importing a file, or files that overlap, changes
   nothing. One ``import`` receipt records the counts and each file's sha256 (the same files again: same receipt).
-- **Gaps:** the replay reads a day with no sign-ins as a day nobody used the app, so a hole in the archive looks
-  like disuse. The counts include the longest run of days with no kept event; check it before trusting a replay.
+- **Gaps:** the replay reads a day with no sign-ins as a day nobody used the app, so a hole in the history looks
+  like disuse. Both commands report ``longest_gap_days``: the longest run of days inside the stored history (every
+  source, every app) with no usage row at all. Check it before trusting a replay; a hole between an archive and
+  the live log shows up here.
 
-**collect** reads the live log since the stored cursor (first run: the 90 days Okta keeps) through
-``OktaAdapter.usage`` and writes the same rows. The rows and the receipt that holds the new cursor commit in one
+**collect** reads the live log since the stored cursor (first run: the whole days of the 90 Okta keeps) up to
+00:00 UTC today, through ``OktaAdapter.usage``, so only whole days are written. It maps the same way; which
+events count is the adapter's ``usage`` rule. The rows and the receipt that holds the new cursor commit in one
 transaction, so a run killed midway leaves the old cursor and the next run reads that span again; re-reading is
-free because rows are idempotent. Each run re-reads the hour before the cursor, for events Okta indexes late.
+free because rows are idempotent. Each run re-reads the day before the cursor, for events Okta indexes late.
 """
 from __future__ import annotations
 
@@ -45,7 +48,7 @@ SSO = "user.authentication.sso"
 IMPORT_SUBJECT = "okta-syslog:import"
 COLLECT_SUBJECT = "okta-syslog:collect"
 LIVE_DAYS = 90                      # what Okta's System Log keeps
-OVERLAP = timedelta(hours=1)        # re-read before the cursor: Okta can index an event after its published time
+OVERLAP = timedelta(days=1)         # re-read before the cursor: Okta can index an event after its published time
 _OKTA_ID = re.compile(r"^[A-Za-z0-9]{1,64}$")   # the adapter's id rule
 _SUFFIXES = (".json", ".jsonl", ".ndjson", ".json.gz", ".jsonl.gz", ".ndjson.gz")
 
@@ -65,13 +68,13 @@ def parse_event(ev: Any, apps: frozenset[str], today: date) -> list[tuple[str, s
         return "not_success"
     pub = ev.get("published")
     try:
-        if not isinstance(pub, str) or len(pub) < 11 or pub[10] != "T":
-            raise ValueError
-        day = date.fromisoformat(pub[:10])
+        day = date.fromisoformat(pub[:10]) if isinstance(pub, str) else None
     except ValueError:
+        day = None
+    if day is None:
         return "published_bad"
-    if day > today:
-        return "published_in_future"
+    if day >= today:
+        return "not_a_whole_day"
     actor = ev.get("actor")
     uid = actor.get("id") if isinstance(actor, dict) else None
     if not isinstance(uid, str) or not _OKTA_ID.match(uid):
@@ -97,27 +100,28 @@ def _sha256(f: Path) -> str:
     return h.hexdigest()
 
 
-def _events(f: Path, skipped: Counter) -> Iterator[Any]:
-    """Every event in one file. A bad line is one ``not_json``; a file that can't be read (or a gzip cut short)
-    is counted once and its readable part kept."""
+def _open(f: Path):
     opener = gzip.open if f.name.lower().endswith(".gz") else open
+    return opener(f, "rt", encoding="utf-8-sig")     # utf-8-sig: a byte-order mark is not part of the data
+
+
+def _events(f: Path, skipped: Counter) -> Iterator[Any]:
+    """Every event in one file: a whole-file JSON array, else one JSON value per line (an array on a line is a
+    batch of events). A bad line is one ``not_json``; a file that can't be read (or a gzip cut short) is counted
+    once and its readable part kept."""
     try:
-        with opener(f, "rt", encoding="utf-8") as fh:  # type: ignore[operator]
-            head = fh.read(1)
-            while head and head.isspace():
-                head = fh.read(1)
-            if head == "[":                                  # one JSON array
-                try:
-                    doc = json.loads(head + fh.read())
-                except json.JSONDecodeError:
-                    skipped["file_not_json"] += 1
-                    return
+        with _open(f) as fh:
+            head = fh.read(4096).lstrip()
+        if head.startswith("["):
+            try:
+                with _open(f) as fh:
+                    doc = json.load(fh)
                 yield from doc
                 return
-            first = True
+            except json.JSONDecodeError:
+                pass                                         # not one array: arrays per line, read below
+        with _open(f) as fh:
             for line in fh:
-                if first:
-                    line, first = head + line, False
                 if not line.strip():
                     continue
                 try:
@@ -125,15 +129,10 @@ def _events(f: Path, skipped: Counter) -> Iterator[Any]:
                 except json.JSONDecodeError:
                     skipped["not_json"] += 1
                     continue
-                if isinstance(doc, list):                    # a batch of events on one line
+                if isinstance(doc, list):
                     yield from doc
                 else:
                     yield doc
-            if first and head.strip():                       # a one-line file with no newline
-                try:
-                    yield json.loads(head)
-                except json.JSONDecodeError:
-                    skipped["not_json"] += 1
     except (OSError, EOFError, zlib.error, UnicodeDecodeError):
         skipped["file_unreadable"] += 1
 
@@ -156,8 +155,10 @@ def _insert_new(c: Connection, rows: Iterable[tuple[str, str, date]]) -> int:
     return (c.execute(select(func.count()).select_from(store.usage)).scalar() or 0) - before
 
 
-def _longest_gap(days: set[date]) -> int:
-    s = sorted(days)
+def longest_gap(c: Connection) -> int:
+    """The longest run of days inside the stored history with no usage row at all (any app, any source)."""
+    s = sorted({d if isinstance(d, date) else date.fromisoformat(str(d))
+                for d in c.execute(select(store.usage.c.day).distinct()).scalars()})
     return max(((b - a).days - 1 for a, b in zip(s, s[1:])), default=0)
 
 
@@ -201,7 +202,7 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
         stats = {"files": len(files), "events_read": read, "kept": kept, "rows_written": written,
                  "earliest_day": min(days).isoformat() if days else None,
                  "latest_day": max(days).isoformat() if days else None,
-                 "longest_gap_days": _longest_gap(days),
+                 "longest_gap_days": longest_gap(c),
                  "skipped": sum(skipped.values()), "skipped_by_reason": dict(sorted(skipped.items()))}
         idem = "okta-import:" + hashlib.sha256(canonical({"files": sorted(s["sha256"] for s in shas),
                                                           "apps": sorted(watched)})).hexdigest()
@@ -223,17 +224,20 @@ def collect(eng: Engine, chain: Chain, adapter: Any, *, now: datetime | None = N
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must carry a timezone")
-    oldest = now - timedelta(days=LIVE_DAYS)
+    def midnight(d: date) -> datetime:
+        return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+    until = midnight(now.astimezone(timezone.utc).date())            # whole days only
+    oldest = midnight((now - timedelta(days=LIVE_DAYS)).astimezone(timezone.utc).date() + timedelta(days=1))
     with eng.connect() as c:
         last = cursor(c)
     since = oldest if last is None else max(oldest, last - OVERLAP)
-    rows = adapter.usage(since, now)
+    rows = adapter.usage(since, until) if since < until else []
     days = {d for _, _, d in rows}
     with store.tx(eng) as c:
         written = _insert_new(c, rows)
-        stats = {"since": since.isoformat(), "until": now.isoformat(), "rows_seen": len(rows),
+        stats = {"since": since.isoformat(), "until": until.isoformat(), "rows_seen": len(rows),
                  "rows_written": written, "earliest_day": min(days).isoformat() if days else None,
-                 "latest_day": max(days).isoformat() if days else None}
+                 "latest_day": max(days).isoformat() if days else None, "longest_gap_days": longest_gap(c)}
         rec = chain.append("import", actor=SYSTEM, subject=COLLECT_SUBJECT, idem=f"collect:{now.isoformat()}",
                            conn=c, data=stats)
     return {**stats, "receipt": rec["id"]}
