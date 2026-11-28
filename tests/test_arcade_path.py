@@ -15,13 +15,14 @@ from lpa import store
 from lpa.agent import run, tools
 from lpa.gateway.hooks import create_app
 from lpa.models import Grant, User
-from lpa.policy.authz import LocalAuthorizer
+from lpa.policy.authz import LocalAuthorizer, StorePeople
 from lpa.receipts import Chain, Signer
 
 TODAY = date(2026, 11, 26)
 KEY, HOOK = "arc_test_key", "hook-token"
+# The agent's side in OpenFGA; the person's own access (admin holds github and netsuite) is asked of the org.
 ALLOW = [(s, "can_call", f"tool:{t}") for s in ("user:admin", "agent:lpa-agent") for t in tools.TOOLS] + \
-        [(s, "reader", "app:github") for s in ("user:admin", "agent:lpa-agent")] + [("user:admin", "reader", "app:netsuite")]
+        [("agent:lpa-agent", "reader", "app:github")]
 
 
 @pytest.fixture
@@ -29,8 +30,10 @@ def world(tmp_path):
     eng = store.connect(f"sqlite:///{tmp_path}/x.db")
     with store.tx(eng) as c:
         store.put_users(c, [User("u1", "employee", "eng")])
-        store.put_grants(c, [Grant("g1", "u1", "github", "gh-read", "read"), Grant("g2", "u1", "netsuite", "ns-read", "read")])
-    return eng, Chain(eng, Signer.generate()), LocalAuthorizer(ALLOW)
+        store.put_grants(c, [Grant("g1", "u1", "github", "gh-read", "read"), Grant("g2", "u1", "netsuite", "ns-read", "read"),
+                             Grant("own-admin-github", "admin", "github", "gh-admin", "admin"),
+                             Grant("own-admin-netsuite", "admin", "netsuite", "ns-admin", "admin")])
+    return eng, Chain(eng, Signer.generate()), LocalAuthorizer(ALLOW, people=StorePeople(eng))
 
 
 def fake_arcade(eng, chain, authz, *, hooks_up=True):
@@ -79,7 +82,8 @@ def test_allowed_call_goes_through_the_hooks_and_the_tool(world):
     eng, chain, authz = world
     t = run.ArcadeTools(KEY, "admin", client=fake_arcade(eng, chain, authz))
     out = t("list_grants", {"app": "github"})
-    assert out == {"app": "github", "permsets": [{"permset": "gh-read", "privilege": "read", "grants": 1}]}
+    assert out == {"app": "github", "permsets": [{"permset": "gh-admin", "privilege": "admin", "grants": 1},
+                                                {"permset": "gh-read", "privilege": "read", "grants": 1}]}
     assert run.result(out)["is_error"] is False
     phases = [(c["data"]["phase"], c["data"]["allowed"]) for c in calls(chain)]
     assert phases == [("pre", True), ("pre", True), ("post", True)]   # /pre hook, the tool's own gate, /post seal
