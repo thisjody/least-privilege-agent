@@ -16,6 +16,7 @@
   <p class="lede">{{ c.sentence }}</p>
   <p class="safety {{ 'ok' if c.safe else 'warn' }}">{{ c.safety }}</p>
   <p class="why">{{ c.why }}</p>
+  {% if c.provisioning %}<p class="warn" role="alert"><strong>Warning:</strong> {{ c.warning or "Removing this may delete the account in the app; undo can't restore its data." }}</p>{% endif %}
 
   {% if c.can_act %}<form method="post" action="/cards/answer">
     <input type="hidden" name="csrf" value="{{ csrf }}">

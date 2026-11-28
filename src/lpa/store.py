@@ -119,7 +119,27 @@ def connect(url: str | None = None) -> Engine:
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
     meta.create_all(eng)
+    _add_new_columns(eng)
     return eng
+
+
+def _add_new_columns(eng: Engine) -> None:
+    """create_all makes missing tables, not missing columns. A database made before a nullable or defaulted column
+    was added gets it here, so an older lpa.db keeps working. Never drops or changes a column."""
+    from sqlalchemy import inspect
+    from sqlalchemy.schema import CreateColumn
+    have = inspect(eng)
+    with eng.begin() as c:
+        for t in meta.sorted_tables:
+            cols = {col["name"] for col in have.get_columns(t.name)}
+            for col in t.columns:
+                if col.name not in cols:
+                    if not col.nullable and col.default is None:
+                        raise RuntimeError(f"{t.name}.{col.name} is new and required; this database needs a rebuild")
+                    ddl = CreateColumn(col).compile(dialect=eng.dialect)
+                    dflt = f" DEFAULT {int(col.default.arg)}" if col.default is not None and \
+                        isinstance(col.default.arg, (bool, int)) else ""
+                    c.exec_driver_sql(f"ALTER TABLE {t.name} ADD COLUMN {ddl}{dflt}")
 
 
 @contextmanager

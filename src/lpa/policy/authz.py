@@ -200,15 +200,18 @@ class OktaPeople:
     OktaAdapter's, because the adapter's retries and rate-limit waits (seconds to minutes) can't fit a 5 s hook.
     """
 
-    def __init__(self, org_url: str, token: str, *, timeout: float = ORG_TIMEOUT, client: httpx.Client | None = None):
+    def __init__(self, org_url: str, token: str | None = None, *, auth: Callable[[], dict[str, str]] | None = None,
+                 timeout: float = ORG_TIMEOUT, client: httpx.Client | None = None):
+        """``token`` is an Okta API token; ``auth`` instead returns the headers of an OAuth service app (preferred:
+        ``OktaAdapter.auth_headers``, which caches its access token and fetches a new one about once an hour)."""
         u = urlsplit(org_url)
         if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment \
                 or u.path not in ("", "/"):
             raise ValueError("the Okta org URL must be a bare https origin, e.g. https://example.okta.com")
-        if not token:
-            raise ValueError("an Okta API token is required")
+        if bool(token) == bool(auth):
+            raise ValueError("give an Okta API token or a service app's headers (one, not both)")
         self._origin = f"https://{u.netloc}"
-        self._headers = {"Authorization": f"SSWS {token}", "Accept": "application/json"}
+        self._auth = auth or (lambda: {"Authorization": f"SSWS {token}", "Accept": "application/json"})
         self._timeout = timeout
         self._http = client or httpx.Client(trust_env=False, follow_redirects=False)
 
@@ -216,8 +219,12 @@ class OktaPeople:
     def from_env(cls, env: dict[str, str] | None = None) -> "OktaPeople":
         env = os.environ if env is None else env
         url, token = (env.get("OKTA_ORG_URL") or "").strip(), (env.get("OKTA_API_TOKEN") or "").strip()
+        if url and (env.get("OKTA_SERVICE_CLIENT_ID") or "").strip():   # the OAuth service app, preferred
+            from lpa.adapters.okta import OktaAdapter
+            return cls(url, auth=OktaAdapter.from_env(env).auth_headers)
         if not url or not token:
-            raise RuntimeError("LPA_ORG=okta needs OKTA_ORG_URL and OKTA_API_TOKEN")
+            raise RuntimeError("LPA_ORG=okta needs OKTA_ORG_URL and either OKTA_SERVICE_CLIENT_ID + OKTA_PRIVATE_KEY "
+                               "or OKTA_API_TOKEN")
         return cls(url, token)
 
     def __repr__(self) -> str:
@@ -227,7 +234,7 @@ class OktaPeople:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("no time left to ask Okta")
-        return self._http.get(self._origin + path, headers=self._headers, timeout=left)
+        return self._http.get(self._origin + path, headers=self._auth(), timeout=left)
 
     @staticmethod
     def _summary(r: httpx.Response) -> str:

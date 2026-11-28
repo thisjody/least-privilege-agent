@@ -170,10 +170,16 @@ def propose(db, today, agent, as_user, direct):
 @main.command()
 @db_opt
 @today_opt
-def decide(db, today):
-    """Group proposals into classes, replay each on history, route auto or card."""
+@adapter_opt
+def decide(db, today, org):
+    """Group proposals into classes, replay each on history, route auto or card. With --org okta it first reads
+    which apps have provisioning on (those never go automatically)."""
     from lpa import decide as decide_mod
     eng, chain = _ctx(db)
+    if org == "okta":
+        adapter = _adapter(eng, org)
+        with store.tx(eng) as c:
+            adapter.store_apps(c)
     out = decide_mod.decide(eng, chain, today=_today(today))
     for d in out:
         click.echo(f"{d.route:5} {d.severity:4} {d.replay.k:>4} of {d.replay.n:<5} {d.key.id()}  {d.why}")

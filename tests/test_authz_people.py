@@ -303,3 +303,43 @@ def test_live_okta_removal_counts_on_the_next_call():
             s.post(f"{org}/api/v1/apps/{crm}/users", headers=h, json={
                 "id": uid, "scope": "USER", "profile": before.json().get("profile") or {}}).raise_for_status()
     assert authz.check(uid, "a", "list_grants", crm).allowed is True
+
+
+def test_okta_person_check_can_use_the_oauth_service_app():
+    """With a service app, every person check carries its access token, never an API token."""
+    calls = {"n": 0}
+
+    def headers():
+        calls["n"] += 1
+        return {"Authorization": "Bearer at-1", "Accept": "application/json"}
+
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers.get("authorization"))
+        return httpx.Response(200, json={"id": UID, "scope": "USER"})
+    p = OktaPeople(ORG, auth=headers, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert p.may_use(UID, APP) is True and seen == ["Bearer at-1"] and calls["n"] == 1
+    with pytest.raises(ValueError):
+        OktaPeople(ORG, "tok", auth=headers)
+    with pytest.raises(ValueError):
+        OktaPeople(ORG)
+
+
+def test_okta_people_from_env_prefers_the_service_app(monkeypatch):
+    from lpa.adapters import okta as okta_mod
+    built = []
+
+    class FakeAdapter:
+        def auth_headers(self):
+            return {"Authorization": "Bearer from-adapter"}
+
+        @classmethod
+        def from_env(cls, env=None):
+            built.append(env)
+            return cls()
+    monkeypatch.setattr(okta_mod, "OktaAdapter", FakeAdapter)
+    env = {"OKTA_ORG_URL": ORG, "OKTA_SERVICE_CLIENT_ID": "0oa-svc", "OKTA_PRIVATE_KEY": "pem", "OKTA_APPS": APP,
+           "OKTA_API_TOKEN": "tok"}
+    p = OktaPeople.from_env(env)
+    assert built and p._auth() == {"Authorization": "Bearer from-adapter"}

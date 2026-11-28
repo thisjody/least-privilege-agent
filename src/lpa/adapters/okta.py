@@ -56,10 +56,10 @@ _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "
                                  "PROFILE_MASTERING"})
 
 
-# The fewest scopes the adapter needs: okta.apps.manage (assign/unassign app users; it also covers reading apps and
-# app users, checked live 11/28) and okta.logs.read (the System Log). The service app's admin role limits which
-# apps it may change.
-SCOPES = ("okta.apps.manage", "okta.logs.read")
+# The fewest scopes: okta.apps.manage (assign/unassign app users; it also covers reading apps and app users, checked
+# live 11/28), okta.logs.read (the System Log), and okta.users.read (the gate's person check looks a login up to its
+# Okta id). The service app's admin role limits which apps it may change.
+SCOPES = ("okta.apps.manage", "okta.logs.read", "okta.users.read")
 
 
 def _b64(b: bytes) -> str:
@@ -184,6 +184,10 @@ class OktaAdapter:
         return f"OktaAdapter(origin={self._origin!r}, auth={how}, apps={self._apps!r})"
 
     # ---- auth -----------------------------------------------------------------------------------------------
+    def auth_headers(self) -> dict[str, str]:
+        """The headers every request to the org carries (a cached OAuth access token, or the API token)."""
+        return self._headers()
+
     def _headers(self) -> dict[str, str]:
         if not self._service_app:
             return {**self._auth, "Accept": "application/json"}

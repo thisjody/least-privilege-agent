@@ -361,3 +361,13 @@ def test_a_group_template_lets_its_members_act_and_nobody_else(world, as_user, f
                                    "evidence_hash": "hash-github-v1", "answer": "approved"})
     call = fake_apply.calls[0][1]
     assert call["approver"] == "carol" and call["groups"] == ("eng", "iam-approvers")   # apply checks it again
+
+
+def test_a_provisioning_card_warns_that_undo_cant_restore_the_account(world, as_user):
+    eng, _ = world
+    with store.tx(eng) as c:
+        c.execute(update(store.classes).where(store.classes.c.id == "github|admin|unused").values(
+            provisioning=True, warning="Removing this may delete the account in the app; undo can't restore its data."))
+    cards = as_user("alice").get("/cards").text
+    assert "undo can&#39;t restore its data" in card_html(cards, "github")
+    assert "undo can&#39;t restore" not in card_html(cards, "jira")

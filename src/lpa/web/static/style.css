@@ -126,3 +126,4 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   .card { padding: 16px; }
   .grants, .list { display: block; overflow-x: auto; }
 }
+.card .warn { background: var(--high-soft); color: var(--high); padding: .5rem .75rem; border-radius: 6px; }
