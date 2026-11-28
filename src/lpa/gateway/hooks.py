@@ -58,7 +58,7 @@ def _user(ctx: Any) -> str:
 
 
 def create_app(eng: Engine, chain: Chain, authz: Authorizer | None = None, *, token: str | None = None) -> Starlette:
-    authz = authz if authz is not None else from_env()
+    authz = authz if authz is not None else from_env(eng)
     secret = (token if token is not None else os.environ.get("LPA_HOOK_TOKEN", "")).encode()
 
     def authed(req: Request) -> bool:

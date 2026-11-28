@@ -65,30 +65,52 @@ def import_cloudtrail(db, raw_dir):
 
 
 def policy_tuples(eng, *, user: str, agent: str = "lpa-agent", withhold: tuple[str, ...] = ()) -> list[str]:
-    """The demo policy: USER lets the agent use every tool, both can read every app, except that the agent's own
-    permission set leaves out the apps in WITHHOLD (so a call there is refused, and that refusal is on the record)."""
+    """The demo policy, the agent's side only: USER lets the agent use every tool, and the agent's own permission set
+    reads every app except those in WITHHOLD (so a call there is refused, and that refusal is on the record).
+    The person's own app access is not here: the gate asks the org for it on every call."""
     from sqlalchemy import select
     from lpa.agent.tools import TOOLS
     with eng.connect() as c:
         apps = sorted(set(c.execute(select(store.grants.c.app)).scalars()))
     rows = [f"user:{user} can_call tool:{t}" for t in TOOLS] + [f"agent:{agent} can_call tool:{t}" for t in TOOLS]
-    rows += [f"user:{user} reader app:{a}" for a in apps]
     rows += [f"agent:{agent} reader app:{a}" for a in apps if a not in withhold]
     return rows
 
 
+def give_person_access(eng, *, user: str, today: date) -> int:
+    """In the fake org only: give USER (the person the agent acts for) their own read access to every app, the way an
+    admin holds it in a real org. Granted today, so it is never itself proposed as unused. Returns grants added."""
+    from sqlalchemy import select
+    from lpa.models import Grant, User
+    g = store.grants
+    with store.tx(eng) as c:
+        apps = sorted(set(c.execute(select(g.c.app)).scalars()))
+        if c.execute(select(store.users.c.id).where(store.users.c.id == user)).first() is None:
+            store.put_users(c, [User(user, "employee", "it")])
+        held = set(c.execute(select(g.c.app).where(g.c.user == user)).scalars())
+        new = [Grant(f"own-{user}-{a}", user, a, "reviewer", "read", granted_on=today) for a in apps if a not in held]
+        store.put_grants(c, new)
+    return len(new)
+
+
 @main.command("policy-init")
 @db_opt
+@today_opt
+@adapter_opt
 @click.argument("out", type=click.Path(dir_okay=False))
 @click.option("--user", default="admin", show_default=True, help="The person the agent acts for.")
 @click.option("--withhold", multiple=True, help="An app left out of the agent's own permission set.")
-def policy_init(db, out, user, withhold):
-    """Write a policy tuples file (for LPA_TUPLES, or to load into OpenFGA) for the current org."""
+def policy_init(db, today, org, out, user, withhold):
+    """Write the agent's side of the policy (for LPA_TUPLES, or to load into OpenFGA) for the current org.
+    With the fake org, also give USER their own access to every app there (with Okta, Okta already holds it)."""
     eng, _ = _ctx(db)
     rows = policy_tuples(eng, user=user, withhold=tuple(withhold))
     with open(out, "w") as f:
         f.write("\n".join(rows) + "\n")
     click.echo(f"wrote {len(rows)} tuples to {out}")
+    if org == "fake":
+        n = give_person_access(eng, user=user, today=_today(today))
+        click.echo(f"gave {user} access to {n} apps in the fake org")
 
 
 @main.command()

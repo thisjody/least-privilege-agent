@@ -1,17 +1,20 @@
 model
   schema 1.1
 
+# The agent's side only. A person's own access to an app is never copied here: it is asked of the org (Okta, or the
+# fake org) on every call (authz.py, PersonSource).
+
 # A named person, and the agent acting for them.
 type user
 
 type agent
 
-# An app. reader: who may see its grants and usage. A person's app access and the agent's are both tuples here.
+# An app. reader: the agent's own permission set covers this app.
 type app
   relations
-    define reader: [user, agent]
+    define reader: [agent]
 
-# A tool the agent can call. On a person: that person lets the agent call it for them.
+# A tool the agent can call. On a person: that person lets the agent call it for them (the leash they put on it).
 # On an agent: the agent's own permission set. A call needs both, plus reader on the app it touches.
 type tool
   relations

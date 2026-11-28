@@ -11,7 +11,7 @@ lpa=(uv run --project "$OLDPWD" lpa)
 echo "== 1. seed the org"
 "${lpa[@]}" seed --today "$today"
 # The agent's own permission set leaves out netsuite, so step 4 has something to refuse.
-"${lpa[@]}" policy-init "$LPA_TUPLES" --user admin --withhold netsuite
+"${lpa[@]}" policy-init "$LPA_TUPLES" --today "$today" --user admin --withhold netsuite
 
 echo "== 2. the agent proposes (same tools and gate as the Claude agent; --agent to use the model)"
 "${lpa[@]}" propose --today "$today" --as-user admin

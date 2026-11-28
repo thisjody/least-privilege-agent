@@ -1,7 +1,8 @@
 """I2, the gateway: the agent never completes a tool call the policy didn't allow for the named person, and any
-failure is a deny. Property-tested over random policies, random calls and random faults.
+failure is a deny. Property-tested over random policies (the agent's side), random org states (the person's side),
+random calls and random faults in either.
 
-The oracle below is written from the model's words (model.fga), not from authz.py.
+The oracle below is written from the model's words (model.fga, authz.py's docstring), not from authz.py's code.
 """
 from __future__ import annotations
 
@@ -28,22 +29,35 @@ TOOLS = list(tools.TOOLS) + ["apply_cut"]
 APPS = ["crm", "hr"]
 ALL = sorted({(f"{k}:{s}", "can_call", f"tool:{t}") for k, ss in (("user", USERS), ("agent", AGENTS))
               for s in ss for t in TOOLS}
-             | {(f"{k}:{s}", "reader", f"app:{a}") for k, ss in (("user", USERS), ("agent", AGENTS))
-                for s in ss for a in APPS})
+             | {(f"agent:{s}", "reader", f"app:{a}") for s in AGENTS for a in APPS})
+HOLDS = sorted((u, a) for u in USERS for a in APPS)   # (person, app) access the org may hold
 
 
-def oracle(tuples: set, user: str, agent: str, tool: str, app: str | None, *, call: bool = True) -> bool:
+def oracle(tuples: set, holds: set, user: str, agent: str, tool: str, app: str | None, *, call: bool = True) -> bool:
     """call=True: a tool call, which must name an app. call=False: tools/list visibility, tool level only."""
     if call and not app:
         return False
     has = lambda u, r, o: (u, r, o) in tuples  # noqa: E731
     ok = has(f"user:{user}", "can_call", f"tool:{tool}") and has(f"agent:{agent}", "can_call", f"tool:{tool}")
     if app is not None:
-        ok = ok and has(f"user:{user}", "reader", f"app:{app}") and has(f"agent:{agent}", "reader", f"app:{app}")
+        ok = ok and has(f"agent:{agent}", "reader", f"app:{app}") and (user, app) in holds
     return ok
 
 
-def http_authz(tuples: set, fault: str) -> OpenFGAAuthorizer:
+class Org:
+    """The person's side: answers from ``holds``, or misbehaves."""
+    def __init__(self, holds: set, fault: str = ""):
+        self.holds, self.fault = holds, fault
+
+    def may_use(self, user, app):
+        if self.fault == "org_raise":
+            raise TimeoutError("org down")
+        if self.fault == "org_lying":
+            return 1
+        return (user, app) in self.holds
+
+
+def http_authz(tuples: set, fault: str, people=None) -> OpenFGAAuthorizer:
     """The real HTTP authorizer against a stand-in OpenFGA that answers from the same tuples, or misbehaves."""
     def handler(req: httpx.Request) -> httpx.Response:
         if fault == "timeout":
@@ -56,7 +70,8 @@ def http_authz(tuples: set, fault: str) -> OpenFGAAuthorizer:
             return httpx.Response(200, json={"resolution": ""})
         k = json.loads(req.content)["tuple_key"]
         return httpx.Response(200, json={"allowed": (k["user"], k["relation"], k["object"]) in tuples})
-    return OpenFGAAuthorizer("http://fga.test", "s", "m", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    return OpenFGAAuthorizer("http://fga.test", "s", "m", people=people,
+                             client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 
 class Raising:
@@ -82,24 +97,28 @@ class FlakyChain(Chain):
 call_st = st.tuples(st.sampled_from(USERS), st.sampled_from(AGENTS), st.sampled_from(TOOLS),
                     st.sampled_from(APPS + [None]), st.sampled_from([False, False, False, True]))
 # Healthy modes weighted up, and policies drawn both sparse and near-complete, so allowed calls are common too.
-mode_st = st.sampled_from(["local", "http"] * 3 + ["timeout", "500", "garbage", "no_answer", "raise", "lying"])
+mode_st = st.sampled_from(["local", "http"] * 3 + ["timeout", "500", "garbage", "no_answer", "raise", "lying"]
+                         + ["org_raise", "org_lying"] * 2)
 tuples_st = st.one_of(st.sets(st.sampled_from(ALL)), st.sets(st.sampled_from(ALL), max_size=12).map(lambda s: set(ALL) - s))
+holds_st = st.one_of(st.just(set(HOLDS)), st.sets(st.sampled_from(HOLDS)))
+org_st = st.sampled_from(["local", "http"])     # which agent-side authorizer the org faults ride on
 
 
-def make_authz(mode: str, tuples: set):
-    if mode == "local":
-        return LocalAuthorizer(tuples)
+def make_authz(mode: str, tuples: set, holds: set, base: str = "local"):
     if mode == "raise":
         return Raising()
     if mode == "lying":
         return Lying()
-    return http_authz(tuples, "" if mode == "http" else mode)
+    org = Org(holds, mode if mode.startswith("org_") else "")
+    if mode == "local" or (mode.startswith("org_") and base == "local"):
+        return LocalAuthorizer(tuples, org)
+    return http_authz(tuples, "" if mode in ("http", "org_raise", "org_lying") else mode, org)
 
 
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(tuples=tuples_st, calls=st.lists(call_st, min_size=1, max_size=12),
-       mode=mode_st)
-def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monkeypatch_session):
+@given(tuples=tuples_st, holds=holds_st, calls=st.lists(call_st, min_size=1, max_size=12),
+       mode=mode_st, base=org_st)
+def test_a_call_completes_only_if_the_policy_allows_it(tuples, holds, calls, mode, base, monkeypatch_session):
     completed: list[tuple] = []
     for name in tools.TOOLS:  # record completions instead of touching data
         monkeypatch_session.setitem(tools._IMPL, name,
@@ -109,14 +128,14 @@ def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monk
         eng = store.connect(f"sqlite:///{d}/x.db")
         signer = Signer.generate()
         chain = FlakyChain(eng, signer)
-        authz = make_authz(mode, tuples)
+        authz = make_authz(mode, tuples, holds, base)
         healthy = mode in ("local", "http")
         expect, recorded = [], 0
         for user, agent, tool, app, chain_down in calls:
             chain.down = chain_down
             args = {"app": app} if app else {}
             out = tools.call(tools.Ctx(eng, chain, authz, user, date(2026, 11, 26), agent), tool, **args)
-            ok = healthy and not chain_down and oracle(tuples, user, agent, tool, app)
+            ok = healthy and not chain_down and oracle(tuples, holds, user, agent, tool, app)
             real_tool = tool in tools.TOOLS
             assert ("denied" not in out) == ok, (user, agent, tool, app, out)
             if ok and real_tool:
@@ -126,17 +145,18 @@ def test_a_call_completes_only_if_the_policy_allows_it(tuples, calls, mode, monk
         assert completed == expect
         got = [r for r in chain.all() if r["body"]["kind"] == "call"]
         assert len(got) == recorded           # exactly one call receipt per call the record could take
-        assert all(r["body"]["data"]["allowed"] is (healthy and oracle(tuples, r["body"]["actor"]["user"],
+        assert all(r["body"]["data"]["allowed"] is (healthy and oracle(tuples, holds, r["body"]["actor"]["user"],
                    r["body"]["actor"]["agent"], r["body"]["subject"], r["body"]["data"]["resource"])) for r in got)
         assert verify(chain.all(), load_public_key(signer.public_pem())) == []
 
 
 @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(tuples=tuples_st, user=st.sampled_from(USERS + [""]), mode=mode_st)
-def test_tools_list_never_shows_a_disallowed_tool(tuples, user, mode):
-    authz = make_authz(mode, tuples)
-    healthy = mode in ("local", "http")
-    want = [t for t in TOOLS if healthy and user and oracle(tuples, user, core.AGENT, t, None, call=False)]
+@given(tuples=tuples_st, holds=holds_st, user=st.sampled_from(USERS + [""]), mode=mode_st)
+def test_tools_list_never_shows_a_disallowed_tool(tuples, holds, user, mode):
+    authz = make_authz(mode, tuples, holds)
+    # tools/list is tool level, so the org is never asked: its faults don't hide tools
+    healthy = mode in ("local", "http", "org_raise", "org_lying")
+    want = [t for t in TOOLS if healthy and user and oracle(tuples, holds, user, core.AGENT, t, None, call=False)]
     assert core.filter_tools(authz, user, core.AGENT, TOOLS) == want
     with tempfile.TemporaryDirectory() as d:
         eng = store.connect(f"sqlite:///{d}/x.db")

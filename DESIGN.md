@@ -5,7 +5,7 @@ An IAM admin can't approve 10,000 suggestions. An agent proposes taking away acc
 - **Grouping.** Proposals come grouped by class: (app, permission set, reason).
 - **Replay.** Each class is replayed against a year of history: "0 of 340 would have broken."
 - **Routing.** A class goes automatically if its permission set's template trusts it. Otherwise it becomes one card for that permission set's approver, riskiest first.
-- **Limits on the agent.** The agent has no apply tool. Every call it makes is checked against OpenFGA for a named person. Every call and every change is a signed receipt, and every change has an undo.
+- **Limits on the agent.** The agent has no apply tool. Every call it makes is checked for a named person: the agent's side against OpenFGA, the person's app access against the org, live. Every call and every change is a signed receipt, and every change has an undo.
 
 ## Invariants (tests/test_invariants*.py prove these)
 1. **I1, authority.** No grant changes unless:
@@ -13,7 +13,7 @@ An IAM admin can't approve 10,000 suggestions. An agent proposes taking away acc
    - the named approver said yes to that exact evidence (the class's `evidence_hash`).
 
    Each change has exactly one `apply_done` receipt, and undo restores exactly what was there before.
-2. **I2, the gateway.** The agent never completes a tool call that OpenFGA didn't allow for the named user. The gateway fails closed: any error means deny. No apply tool exists for the agent.
+2. **I2, the gateway.** The agent never completes a tool call that the policy didn't allow for the named user (OpenFGA for the agent's side, the org for the person's app access, both asked on that call). The gateway fails closed: any error means deny. No apply tool exists for the agent.
 3. **I3, the record.**
    - The receipt chain verifies.
    - A crash at any point in apply or undo never applies twice and never loses a receipt. `reconcile()` finishes or rolls forward every in-flight change.
@@ -88,10 +88,12 @@ src/lpa/
 - `apply.reconcile(eng, chain, adapter) -> dict` finds intents without a done receipt, asks `adapter.exists`, and writes the missing done receipt (or re-runs the step). It is safe to run any number of times.
 
 ### Part G: policy, gateway and agent
-- `policy/model.fga` is one OpenFGA model (DSL). It covers people's app grants and the agent's tool grants; the agent's permissions are one more permission set. The tuple shape is `user:<id> can_call tool:<name>` for a person allowing the agent to act, `agent:<id> ...`, and tools scoped to resources.
+- `policy/model.fga` is one OpenFGA model (DSL) for the agent's side only: `user:<id> can_call tool:<name>` (the person lets the agent call it: the leash, which only this system records), `agent:<id> can_call tool:<name>` and `agent:<id> reader app:<name>` (the agent's own permission set). A person's own app access is never a tuple.
+- `policy.authz.PersonSource` (Protocol): `may_use(user, app) -> bool`, raising on any error. `OktaPeople` asks Okta live (one GET of the app user; a login is looked up to its id first; no retries, a 2 s budget); `StorePeople(eng)` asks the fake org (a present grant on the app). `LPA_ORG=okta|fake` picks one.
+- Check order: person can_call tool, agent can_call tool, agent reader app (OpenFGA), then the person's app access (the org). The org is asked last, and only for a call that names an app.
 - `policy.authz.Authorizer` (Protocol): `check(user, agent, tool, resource) -> Decision(allowed: bool, reason: str)`.
-  - `OpenFGAAuthorizer(url, store_id, model_id)` makes an HTTP Check. Any error or timeout returns deny.
-  - `LocalAuthorizer(tuples)` evaluates the same model's relations in-process (faithful fake). A contract test runs the same cases against both when `OPENFGA_URL` is set; on lid, run the real `openfga` binary.
+  - `OpenFGAAuthorizer(url, store_id, model_id, people=...)` makes HTTP Checks sharing one 2 s budget. Any error or timeout, on either side, returns deny.
+  - `LocalAuthorizer(tuples, people=...)` evaluates the same model's relations in-process (faithful fake). A contract test runs the same cases against both when `OPENFGA_URL` is set; on lid, run the real `openfga` binary.
 - `gateway.core.gate_call(authz, chain, *, user, agent, tool, resource, args) -> Decision` writes a `call` receipt (allowed or denied) before returning. If the receipt can't be written, it denies. `filter_tools(authz, user, agent, tools) -> list` backs `tools/list` filtering.
 - `gateway.hooks` is a Starlette app implementing Arcade Contextual Access webhooks per `ArcadeAI/schemas logic_extensions/http/1.0/schema.yaml` (fetch and pin it).
   - Routes: `/access` (tool visibility, filtered by authz), `/pre` (deny or allow the call via gate_call), `/post` (seal: a `call` receipt for the result), `/health`.
