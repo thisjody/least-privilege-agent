@@ -25,7 +25,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from lpa import store
 from lpa.adapters.base import Adapter
-from lpa.models import SEVERITY_ORDER, ClassKey, Template
+from lpa.models import SEVERITY_ORDER, ClassKey, Template, approver_group, in_group
 from lpa.receipts import Chain
 
 SYSTEM = {"user": "system", "agent": "lpa"}
@@ -296,8 +296,17 @@ def run_auto(eng: Engine, chain: Chain, adapter: Adapter, *, today: date) -> dic
     return out
 
 
+def _may_answer(t: Template | None, approver: str, groups: tuple[str, ...]) -> bool:
+    """The template names this person exactly, or names a group this person's sign-in says they are in."""
+    if t is None or not approver:
+        return False
+    return in_group(t.approver, groups) if approver_group(t.approver) else approver == t.approver
+
+
 def approve(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, approver: str, evidence_hash: str,
-            answer: str, except_ids: tuple[str, ...] | list[str] = ()) -> dict:
+            answer: str, except_ids: tuple[str, ...] | list[str] = (), groups: tuple[str, ...] | list[str] = ()) -> dict:
+    """``groups`` is the signed-in person's Okta groups; it matters only when the template names a group."""
+    groups = tuple(groups)
     actor = {"user": approver, "agent": "dashboard"}
     with store.tx(eng) as c:
         row = _row(c, class_id)
@@ -310,7 +319,7 @@ def approve(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, appro
             why = f"the answer must be one of {', '.join(ANSWERS)}"
         elif row["route"] != "card" or row["state"] != "pending":
             why = "this card is not waiting for an answer"
-        elif t is None or approver != t.approver:
+        elif not _may_answer(t, approver, groups):
             why = "only this permission set's approver can answer this card"
         elif evidence_hash != row["evidence_hash"]:
             why = "the evidence changed since this card was shown; reload it and look again"
@@ -321,7 +330,8 @@ def approve(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, appro
                          data={"action": "approve", "answer": answer, "evidence_hash": evidence_hash, "reason": why})
             return {"ok": False, "reason": why}
         a = chain.append("approve", actor=actor, subject=class_id, idem=f"approve:{class_id}:{evidence_hash}", conn=c,
-                         data={"answer": answer, "evidence_hash": evidence_hash, "except_ids": except_ids})
+                         data={"answer": answer, "evidence_hash": evidence_hash, "except_ids": except_ids,
+                               **({"as_member_of": approver_group(t.approver)} if approver_group(t.approver) else {})})
         c.execute(update(store.classes).where(C.id == class_id, C.state == "pending",
                                               C.evidence_hash == evidence_hash).values(state=answer))
     out: dict[str, Any] = {"ok": True, "receipt": a["id"]}

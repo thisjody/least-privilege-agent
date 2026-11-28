@@ -29,7 +29,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from lpa import receipts, store
-from lpa.models import SEVERITY_ORDER, ClassKey, Replay, Template, to_dict
+from lpa.models import SEVERITY_ORDER, ClassKey, Replay, Template, approver_group, in_group, to_dict
 
 log = logging.getLogger("lpa.web")
 HERE = Path(__file__).parent
@@ -98,10 +98,10 @@ def _span(days: int) -> str:
 def replay_line(rp: Replay) -> tuple[str, bool]:
     """The one sentence that says whether history backs this removal, and whether it reads as safe."""
     if rp.n == 0:
-        return (f"No past removals like this in {_span(rp.days_seen)} of history, "
+        return (f"No past cases like this in {_span(rp.days_seen)} of history, "
                 "so there is no evidence yet that it is safe."), False
     pct = f" ({rp.k / rp.n:.0%})" if rp.k else ""
-    return f"{rp.k:,} of {rp.n:,} would have broken in {_span(rp.days_seen)}{pct}.", rp.k == 0
+    return f"{rp.k:,} of {rp.n:,} past cases would have broken in {_span(rp.days_seen)}{pct}.", rp.k == 0
 
 
 def risk_order(cl: dict) -> tuple:
@@ -132,12 +132,20 @@ def _grant_rows(c: Any, ids: list[str]) -> list[dict]:
     return rows
 
 
-def is_approver(t: Template | None, user: str) -> bool:
-    """Okta logins are case-insensitive, so the match is too."""
-    return bool(t) and hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
+def is_approver(t: Template | None, user: str, groups: tuple[str, ...] = ()) -> bool:
+    """The template names this person (Okta logins are case-insensitive, so the match is too), or names an Okta
+    group the person's sign-in says they are in (``group:<name>``, exact)."""
+    if not t or not user:
+        return False
+    if approver_group(t.approver):
+        return in_group(t.approver, groups)
+    return hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
 
 
-def _card(c: Any, cl: dict, user: str, show_all: bool) -> dict:
+MAX_GROUPS = 200   # kept from the groups claim at sign-in; the session cookie stays small
+
+
+def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) -> dict:
     ids = cl["grant_ids"]
     shown = _grant_rows(c, ids if show_all else ids[:SAMPLE])
     key, t = cl["key"], cl["template"]
@@ -147,11 +155,13 @@ def _card(c: Any, cl: dict, user: str, show_all: bool) -> dict:
     return dict(cl, risk=RISK[cl["severity"]], safety=safety, safe=safe, shown=shown, more=len(ids) > len(shown),
                 sentence=f"Remove {key.permset} access to {key.app} from {_plural(len(ids), 'account')} "
                          f"that {reason}.",
-                approver=t.approver if t else None, can_act=is_approver(t, user))
+                approver=t.approver if t else None, can_act=is_approver(t, user, groups))
 
 
 def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) -> Starlette:
     dev_user, oidc, secret, https_only = _identity()
+    dev_groups = tuple(g.strip() for g in os.environ.get("LPA_DEV_GROUPS", "").split(",") if g.strip()) \
+        if dev_user else ()
     jenv = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(default=True))
     jenv.filters["plural"] = _plural
 
@@ -160,6 +170,13 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if not u:
             raise HTTPException(303, headers={"Location": "/login"})
         return u
+
+    def groups(request: Request) -> tuple[str, ...]:
+        """The signed-in person's Okta groups, from the ID token at sign-in."""
+        if dev_user:
+            return dev_groups
+        g = request.session.get("groups")
+        return tuple(x for x in g if isinstance(x, str)) if isinstance(g, list) else ()
 
     def csrf(request: Request) -> str:
         tok = request.session.get("csrf")
@@ -204,7 +221,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         with eng.connect() as c:
             pending = sorted(_load_classes(c, store.classes.c.route == "card", store.classes.c.state == "pending"),
                              key=risk_order)
-            items = [_card(c, cl, user, cl["id"] == show) for cl in pending]
+            items = [_card(c, cl, user, groups(request), cl["id"] == show) for cl in pending]
         return render(request, "cards.html", cards=items, mine=sum(1 for i in items if i["can_act"]))
 
     async def answer(request: Request) -> Response:
@@ -218,7 +235,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = store.get_template(c, ClassKey.parse(cid).permset) if row else None
         if not row or row["route"] != "card":
             raise HTTPException(404, "No such card.")
-        if not is_approver(t, user):
+        if not is_approver(t, user, groups(request)):
             raise HTTPException(403, "Only this permission set's approver can answer this card.")
         if row["state"] != "pending":
             flash(request, "This card was already answered. Nothing was changed.", "warn")
@@ -232,9 +249,12 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             except_ids = tuple(g for g in in_class if g not in keep)
         apply = importlib.import_module("lpa.apply")
         failed = False
-        try:   # the template's own spelling of the approver, which apply compares exactly
-            apply.approve(eng, chain, adapter, class_id=cid, approver=t.approver,
-                          evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids)
+        # A named approver: the template's own spelling, which apply compares exactly. A group: the person, and the
+        # groups their sign-in carried, which apply checks against the template again.
+        extra = {"groups": groups(request)} if approver_group(t.approver) else {}
+        try:
+            apply.approve(eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
+                          evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids, **extra)
         except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
             log.exception("approve failed for %s", cid)
             failed = True
@@ -265,7 +285,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = r["template"]
             r.update(removed=n - undone, undone=undone, how="Automatic" if r["route"] == "auto" else
                      STATE.get(r["state"], r["state"]),
-                     can_act=is_approver(t, user))
+                     can_act=is_approver(t, user, groups(request)))
         return render(request, "applied.html", rows=rows)
 
     async def undo(request: Request) -> Response:
@@ -277,7 +297,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             t = store.get_template(c, ClassKey.parse(cid).permset) if exists else None
         if not exists:
             raise HTTPException(404, "No such change.")
-        if not is_approver(t, user):
+        if not is_approver(t, user, groups(request)):
             raise HTTPException(403, "Only this permission set's approver can undo this change.")
         ch = store.changes
 
@@ -304,7 +324,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         user = who(request)
         with eng.connect() as c:
             ts = store.all_templates(c)
-        rows = [dict(to_dict(t), can_act=is_approver(t, user)) for t in ts]
+        rows = [dict(to_dict(t), can_act=is_approver(t, user, groups(request))) for t in ts]
         return render(request, "templates.html", rows=rows)
 
     async def save_template(request: Request) -> Response:
@@ -317,7 +337,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         except ValueError:
             pct, cap = -1.0, -1
         approver, ceiling = field(form, "approver").strip(), field(form, "ceiling")
-        if not approver or not 0 <= pct <= 100 or cap < 0 or ceiling not in SEVERITY_ORDER:
+        if not approver or approver == "group:" or not 0 <= pct <= 100 or cap < 0 or ceiling not in SEVERITY_ORDER:
             flash(request, "Not saved. Check the approver, the break rate (0 to 100), the risk level and the daily "
                            "limit.", "warn")
             return back("/templates")
@@ -327,7 +347,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
                     old = store.get_template(c, permset)
                     if old is None:
                         raise HTTPException(404, "No such template.")
-                    if not is_approver(old, user):
+                    if not is_approver(old, user, groups(request)):
                         raise HTTPException(403, "Only this template's approver can change it.")
                     new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
                                    threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
@@ -368,13 +388,14 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if dev_user:
             return back("/cards")
         try:
-            user = oidc.finish(request.session, dict(request.query_params))
+            user, member_of = oidc.finish(request.session, dict(request.query_params))
         except SignInError as e:
             log.warning("sign-in refused: %s", e)
             request.session.pop("user", None)
             return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
         request.session.clear()
         request.session["user"] = user
+        request.session["groups"] = list(member_of[:MAX_GROUPS])
         return back("/cards")
 
     async def logout(request: Request) -> Response:

@@ -263,17 +263,46 @@ def export(db, out):
 
 
 @main.command()
+@db_opt
+@click.argument("target")
+def anchor(db, target):
+    """Write the record's latest id to TARGET (a directory or gs://bucket/prefix) that the key holder can add to but
+    not change. Run it on a schedule; `lpa verify --anchors` then catches a rewritten history."""
+    from lpa import anchor as anchors
+    eng, chain = _ctx(db)
+    h = anchors.head(chain)
+    if h is None:
+        click.echo("nothing to anchor: the record is empty")
+        return
+    try:
+        where = anchors.write(target, h, token=os.environ.get("LPA_ANCHOR_TOKEN"))
+    except anchors.AnchorConflict as e:
+        click.echo(f"refused: {e}. The record no longer matches what was anchored.", err=True)
+        sys.exit(1)
+    click.echo(f"anchored #{h['seq']} {h['id'][:16]} at {where}")
+
+
+@main.command()
 @click.argument("record", type=click.File("r"))
 @click.argument("public_key", type=click.File("rb"))
-def verify(record, public_key):
-    """Check a signed record offline: every signature, and that nothing was changed, dropped or reordered."""
+@click.option("--anchors", "anchor_dir", type=click.Path(file_okay=False, exists=True),
+              help="A directory of anchors (e.g. downloaded from the bucket) the record must still match.")
+def verify(record, public_key, anchor_dir):
+    """Check a signed record offline: every signature, and that nothing was changed, dropped or reordered. With
+    --anchors, also that it still matches every anchor written outside the key holder's reach."""
     rs = [json.loads(line) for line in record if line.strip()]
     problems = receipts.verify(rs, receipts.load_public_key(public_key.read()))
+    if anchor_dir:
+        from lpa import anchor as anchors
+        found = anchors.load_dir(anchor_dir)
+        problems += anchors.check(rs, found)
+        if not found:
+            problems.append("no anchors found in that directory")
     if problems:
         for p in problems:
             click.echo(p, err=True)
         sys.exit(1)
-    click.echo(f"ok: {len(rs)} records, all signed, chain intact")
+    click.echo(f"ok: {len(rs)} records, all signed, chain intact" + (" and matching every anchor" if anchor_dir else ""))
 
 
 if __name__ == "__main__":

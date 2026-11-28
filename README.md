@@ -3,7 +3,7 @@
 Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes taking away access nobody uses, and a small system around it that decides what's safe to remove without asking and what needs a person.
 
 - **Grouped.** Proposals come grouped by class: one app, one permission set, one reason (unused, account off, contractor ended).
-- **Replayed.** Each class is replayed against a year of history: *"5 of 14,089 past removals would have broken."*
+- **Replayed.** Each class is replayed against a year of history: *"5 of 14,089 past cases would have broken."* A past case is one grant at one past monthly cut where the same rule would have removed it; it "broke" if the person used the app again within 30 days. Fewer than 10 past cases is never enough to go automatically.
 - **Routed.**
   - A class goes automatically only if its permission set's template allows it, it isn't high-risk, its break rate is inside the template's limit, and there are enough past cases to trust.
   - Everything else is one card for that permission set's approver, riskiest first.
@@ -29,8 +29,8 @@ What one run looks like (today = 2026-11-26, seed 7):
 - **Proposed:** 9,721 grants in 13 classes. The agent's own permission set leaves out netsuite, so its one call there was refused and recorded.
 - **Automatic:** 9 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow.
 - **Cards:** 4, across high, medium and low risk. Two of them stand out:
-  - Seasonal tax-prep access: *"144 of 499 past removals would have broken (28.9%)"*. The replay is what keeps it from going automatically.
-  - Quarterly service jobs: *"5 of 5 would have broken"*.
+  - Seasonal tax-prep access: *"144 of 499 past cases would have broken (28.9%)"*. The replay is what keeps it from going automatically.
+  - Quarterly service jobs: *"5 of 5 past cases would have broken"*.
 
 Then, in the dashboard (http://127.0.0.1:8000):
 1. Approve a card, or approve all but the accounts you uncheck.
@@ -42,6 +42,8 @@ To check a record offline:
 lpa export record.jsonl
 lpa verify record.jsonl record.jsonl.pub.pem
 ```
+
+A signature proves who wrote the record, not that the key holder didn't rewrite it and sign it again. So `lpa anchor <dir or gs://bucket/prefix>` (run it on a schedule) writes the latest record id where the key holder can add but not change or delete: a bucket owned by whoever checks the record, with the writer given only create and read. Then `lpa verify ... --anchors <downloaded anchors>` also fails if any anchored record changed or the record got shorter.
 
 ## Parts
 
@@ -67,6 +69,7 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
   - **Apps with provisioning on never go automatically.** When Okta pushes changes into an app, removing the assignment can delete the account and its data there, and undo can't restore them. The adapter reads each app's provisioning features, and treats an app it can't read as on. Those classes are always a card, with that warning.
   - Usage comes from successful single sign-ons in the System Log, which Okta keeps for 90 days.
   - `scripts/okta_fixtures.py` builds a small `lpa-test-*` world in a test org; `--signins` signs some of its users in, so there is real usage to read; `--teardown` removes all of it.
+- **Approvers:** a template's approver is one person's Okta login, or `group:<name>` for anyone in that Okta group. The group comes from the ID token's `groups` claim, so give the dashboard's Okta app a groups claim filter that includes it.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
   - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.

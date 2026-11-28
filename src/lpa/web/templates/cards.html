@@ -46,7 +46,7 @@
     </div>
   </form>
     {% else %}
-    <p class="readonly">{% if c.approver %}Only {{ c.approver }} can answer this card.{% else %}No template names an approver for {{ c.key.permset }}, so nobody can answer this yet.{% endif %}</p>
+    <p class="readonly">{% if c.approver %}Only {% if c.approver.startswith("group:") %}members of the Okta group {{ c.approver[6:] }}{% else %}{{ c.approver }}{% endif %} can answer this card.{% else %}No template names an approver for {{ c.key.permset }}, so nobody can answer this yet.{% endif %}</p>
     {% endif %}
 </article>
 {% endfor %}

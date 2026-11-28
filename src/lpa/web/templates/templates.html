@@ -29,7 +29,7 @@
     <dt>Highest risk</dt><dd>{{ {"LOW": "Low", "MED": "Medium", "HIGH": "High"}[t.ceiling] }}</dd>
     <dt>Daily limit</dt><dd>{{ "{:,}".format(t.daily_cap) }}</dd>
   </dl>
-  <p class="readonly">Only {{ t.approver }} can change this template.</p>
+  <p class="readonly">Only {% if t.approver.startswith("group:") %}members of the Okta group {{ t.approver[6:] }}{% else %}{{ t.approver }}{% endif %} can change this template.</p>
   {% endif %}
 </section>
 {% else %}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import date
+from collections.abc import Iterable
 from typing import Any, Literal
 
 Severity = Literal["LOW", "MED", "HIGH"]
@@ -62,9 +63,27 @@ class ClassKey:
         return cls(a, p, r)
 
 
+# A template's approver is one person (their Okta login) or an Okta group, written ``group:<name>``.
+GROUP = "group:"
+
+
+def approver_group(approver: str) -> str | None:
+    """The Okta group a template names as its approver, or None if it names one person."""
+    a = approver.strip()
+    return a[len(GROUP):] or None if a.startswith(GROUP) else None
+
+
+def in_group(approver: str, groups: Iterable[str]) -> bool:
+    """Whether the sign-in's groups (the ID token's ``groups`` claim) include the group this approver names.
+    Group names match exactly."""
+    g = approver_group(approver)
+    return g is not None and any(isinstance(x, str) and x == g for x in groups)
+
+
 @dataclass(frozen=True)
 class Template:
-    """Per permission set: who approves, and when a class may go without asking."""
+    """Per permission set: who approves, and when a class may go without asking. ``approver`` is a person's Okta
+    login, or ``group:<name>`` for anyone in that Okta group."""
     permset: str
     approver: str
     auto: bool = False
@@ -75,7 +94,8 @@ class Template:
 
 @dataclass(frozen=True)
 class Replay:
-    """'Would have broken k of n': of n past removals the same rule would have made, k were used again soon after."""
+    """'k of n past cases would have broken'. A past case is one grant at one past monthly cut where the same rule
+    would have removed it (a grant can be a case at several cuts); k of them were used again within the horizon."""
     k: int
     n: int
     days_seen: int                  # how many days of history the replay could see
