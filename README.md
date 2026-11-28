@@ -54,13 +54,17 @@ lpa verify record.jsonl record.jsonl.pub.pem
 | `apply.py` | Applies and undoes one grant at a time by record id. The record is written before the change and after it, so a crash at any point is finished by `lpa reconcile`, never applied twice. |
 | `web/` | The dashboard, server-rendered. Sign-in is Okta (OIDC). |
 | `adapters/` | Okta (Management API) and a local fake org with fault injection. |
+| `importers/okta_syslog.py` | Loads Okta sign-in history: a year from your System Log archive, then a daily read of the live log. |
 | `importers/cloudtrail.py` | Loads a real org's activity from CloudTrail logs, as a second source beside the synthetic one. |
 
 Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
 
 ## Against a real Okta org and Arcade
 
-- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
+- **Okta:** set `OKTA_ORG_URL`, `OKTA_API_TOKEN` and `OKTA_APPS`, then pass `--org okta` to `auto`, `reconcile` and `serve`.
+- **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
+  - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
+  - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe. Removing an app assignment in Okta can deprovision the account in the downstream app, and an undo can't bring that account's data back.
 - **Arcade:** run `lpa hooks` behind HTTPS with `LPA_HOOK_TOKEN`. In the Arcade dashboard, under Contextual Access, create a webhook extension pointing at it, with Bearer auth and every hook set to **Fail closed**.
 - **The agent:** `lpa propose --agent`, with `ANTHROPIC_API_KEY` set.
 

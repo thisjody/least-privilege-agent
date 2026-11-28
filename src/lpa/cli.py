@@ -64,6 +64,33 @@ def import_cloudtrail(db, raw_dir):
     click.echo(json.dumps(cloudtrail.import_into(eng, raw_dir)))
 
 
+@main.command("import-okta-log")
+@db_opt
+@click.argument("path", type=click.Path(exists=True))
+@click.option("--apps", default=None, help="Comma list of Okta app ids to keep (default OKTA_APPS).")
+def import_okta_log(db, path, apps):
+    """Load sign-in history from Okta System Log exports (JSON lines or a JSON array, optionally .gz): the
+    year your log streaming or SIEM kept. Safe to run again on the same or overlapping files."""
+    from lpa.importers import okta_syslog
+    eng, chain = _ctx(db)
+    watched = (apps if apps is not None else os.environ.get("OKTA_APPS", "")).split(",")
+    try:
+        click.echo(json.dumps(okta_syslog.import_files(eng, chain, path, apps=watched)))
+    except okta_syslog.ImportFailed as e:
+        raise click.ClickException(str(e)) from e
+
+
+@main.command("collect-okta-log")
+@db_opt
+def collect_okta_log(db):
+    """Read new sign-ins from the live Okta System Log (OKTA_ORG_URL, OKTA_API_TOKEN, OKTA_APPS) since the last
+    run; the first run reads the 90 days Okta keeps. Run it daily so history grows past 90 days."""
+    from lpa.adapters.okta import OktaAdapter
+    from lpa.importers import okta_syslog
+    eng, chain = _ctx(db)
+    click.echo(json.dumps(okta_syslog.collect(eng, chain, OktaAdapter.from_env())))
+
+
 def policy_tuples(eng, *, user: str, agent: str = "lpa-agent", withhold: tuple[str, ...] = ()) -> list[str]:
     """The demo policy: USER lets the agent use every tool, both can read every app, except that the agent's own
     permission set leaves out the apps in WITHHOLD (so a call there is refused, and that refusal is on the record)."""

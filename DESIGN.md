@@ -26,6 +26,7 @@ src/lpa/
   receipts.py    Signer, Chain.append(kind, actor, subject, data, idem, conn), verify()  [foundation, Er]
   seed.py        synthetic org                                       [part D: data+decide]
   importers/cloudtrail.py  flaws.cloud CloudTrail -> users/grants/usage [part D]
+  importers/okta_syslog.py Okta System Log exports + daily live read -> usage [lane H]
   rules.py       candidates(): the deterministic evidence behind propose_cut [part D]
   decide.py      severity, replay, route; writes classes + decide receipts [part D]
   adapters/base.py, fake.py, okta.py   remove/restore one grant        [part A: apply]
@@ -64,6 +65,7 @@ src/lpa/
   - Route: `auto` iff the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, and `replay.rate <= template.threshold`. Otherwise `card`.
   - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
   - It is idempotent per (class id, evidence_hash).
+- `importers/okta_syslog.py` is where Okta usage history comes from. `import_files(eng, chain, path, *, apps, today=None) -> dict` reads System Log exports (the year from the customer's archive). `collect(eng, chain, adapter, *, now=None) -> dict` reads the live log since a cursor through `OktaAdapter.usage`. Both keep successful `user.authentication.sso` to a watched AppInstance, map it the adapter's way (person = actor id, app = app instance id, day = UTC date of `published`), and insert only rows that aren't there. Each run writes one `import` receipt in the same transaction as its rows; the latest collect receipt's `until` is the cursor.
 - The CloudTrail importer is ported from `ok2:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
 
 ### Part A: apply and undo

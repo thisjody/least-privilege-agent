@@ -41,6 +41,7 @@ KINDS = (
     "undo_done",
     "template_edit",   # a template changed (including auto switched off by an undo)
     "denied",          # something the system refused to do (e.g. over a daily cap, no evidence match)
+    "import",          # usage history loaded (an archive import or a daily System Log read): counts, file hashes
 )
 
 
