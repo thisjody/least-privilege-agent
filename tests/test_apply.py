@@ -7,11 +7,11 @@ from datetime import date
 import pytest
 from sqlalchemy import select
 
-from apply_world import build, by_kind, class_row, present, set_hash
+from apply_world import TEMPLATES, build, by_kind, class_row, present, set_hash
 from lpa import apply, store
 from lpa.adapters.base import AdapterError, Crash
 from lpa.adapters.fake import FakeOrg
-from lpa.models import Grant
+from lpa.models import Grant, Template
 
 D0, D1 = date(2026, 11, 26), date(2026, 11, 27)
 A1, B2, H3, C2, D2 = ("app1|P1|unused", "app2|P1|inactive_user", "app3|P1|unused", "app1|P2|unused",
@@ -273,3 +273,32 @@ def test_a_class_with_an_unseen_grant_still_settles(w):
     apply.run_auto(w.eng, w.chain, org, today=D1)
     assert present(w.eng)["a1"] and "a1" not in changes(w)            # never claimed, never marked removed
     assert class_row(w.eng, A1)["state"] == "applied"
+
+
+GROUP_TEMPLATES = dict(TEMPLATES, P2=Template("P2", approver="group:iam-approvers", auto=False, threshold=0.0,
+                                               ceiling="LOW", daily_cap=500))
+
+
+@pytest.mark.parametrize("groups,ok", [(("iam-approvers",), True), (("eng", "iam-approvers"), True), ((), False),
+                                       (("IAM-Approvers",), False), (("iam-approvers-x",), False)])
+def test_a_group_approver_is_anyone_whose_sign_in_names_that_group(tmp_path, groups, ok):
+    w = build(tmp_path, templates=GROUP_TEMPLATES)
+    h = class_row(w.eng, C2)["evidence_hash"]
+    res = apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="dana", evidence_hash=h, answer="approved",
+                        groups=groups)
+    assert res["ok"] is ok
+    if ok:
+        a = by_kind(w.chain, "approve")[-1]["body"]
+        assert a["actor"]["user"] == "dana" and a["data"]["as_member_of"] == "iam-approvers"
+        assert not present(w.eng)["c1"]
+    else:
+        assert "approver" in res["reason"] and present(w.eng)["c1"] and w.org.calls["remove"] == 0
+
+
+def test_the_group_name_itself_is_not_a_login(tmp_path):
+    """Someone whose login happens to be the template's literal text gets nothing from it."""
+    w = build(tmp_path, templates=GROUP_TEMPLATES)
+    h = class_row(w.eng, C2)["evidence_hash"]
+    res = apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="group:iam-approvers", evidence_hash=h,
+                        answer="approved")
+    assert not res["ok"]

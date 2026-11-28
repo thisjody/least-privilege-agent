@@ -158,3 +158,22 @@ def test_refuses_to_start_without_a_session_secret(tmp_path, okta_env, monkeypat
     monkeypatch.setenv("LPA_DEV_USER", "alice")          # dev and Okta at once is ambiguous: refuse
     with pytest.raises(RuntimeError, match="not both"):
         create_app(eng, Chain(eng, Signer.generate()), None, today=date(2026, 11, 26))
+
+
+def test_groups_claim_is_kept_for_approver_checks(tmp_path, fake, okta_env):
+    """The ID token's groups claim decides group approvers; a missing or odd claim means no groups."""
+    from lpa.models import Template
+    from lpa.web.app import create_app
+    eng = store.connect(f"sqlite:///{tmp_path}/g.db")
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "group:iam-approvers"))
+        store.put_template(c, Template("viewer", "someone-else"))
+    for claim, can in ((["eng", "iam-approvers"], True), (["eng"], False), ("iam-approvers", False), (None, False)):
+        cl = TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=object(), today=date(2026, 11, 26)))
+        fake.override = {} if claim is None else {"groups": claim}
+        q = begin(cl, fake)
+        assert "groups" in q["scope"].split()
+        cl.get("/callback", params={"code": "c1", "state": q["state"]}, follow_redirects=False)
+        page = cl.get("/templates").text
+        assert ('name="permset" value="admin"' in page) is can          # the edit form shows only to members
+        assert 'name="permset" value="viewer"' not in page

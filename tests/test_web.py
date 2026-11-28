@@ -66,9 +66,9 @@ def fake_apply(monkeypatch):
     mod = types.ModuleType("lpa.apply")
     mod.calls = []
 
-    def approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()):
+    def approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=(), **kw):
         mod.calls.append(("approve", dict(class_id=class_id, approver=approver, evidence_hash=evidence_hash,
-                                          answer=answer, except_ids=except_ids)))
+                                          answer=answer, except_ids=except_ids, **kw)))
         with store.tx(eng) as c:
             c.execute(update(store.classes).where(store.classes.c.id == class_id,
                                                   store.classes.c.evidence_hash == evidence_hash).values(state=answer))
@@ -345,3 +345,19 @@ def test_template_edit_writes_a_signed_record_with_before_and_after(world, as_us
     bad = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "write", "approver": "alice",
                                            "threshold": "250", "ceiling": "LOW", "daily_cap": "5"})
     assert "Not saved" in bad.text and chain.count() == before
+
+
+def test_a_group_template_lets_its_members_act_and_nobody_else(world, as_user, fake_apply, monkeypatch):
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "group:iam-approvers"))
+    monkeypatch.setenv("LPA_DEV_GROUPS", "eng")
+    assert 'value="approved"' not in card_html(as_user("carol").get("/cards").text, "github")
+    monkeypatch.setenv("LPA_DEV_GROUPS", "eng,iam-approvers")
+    cl = as_user("carol")
+    card = card_html(cl.get("/cards").text, "github")
+    assert 'value="approved"' in card
+    cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "github|admin|unused",
+                                   "evidence_hash": "hash-github-v1", "answer": "approved"})
+    call = fake_apply.calls[0][1]
+    assert call["approver"] == "carol" and call["groups"] == ("eng", "iam-approvers")   # apply checks it again
