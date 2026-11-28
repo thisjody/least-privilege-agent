@@ -2,7 +2,8 @@
 
 There is NO apply tool. Removing access happens only in lpa.apply, after a template or a named approver clears it.
 Every tool call goes through ``gateway.core.gate_call`` first (policy check + signed receipt), whether it comes from
-the in-repo runner (agent/run.py), ``propose_all``, or the arcade-mcp server below (``python -m lpa.agent.tools``).
+the runner with --direct (agent/run.py), ``propose_all``, or the tool server Arcade calls (``lpa worker``, below), where
+Arcade has already asked our hooks. ``python -m lpa.agent.tools`` serves the same tools over stdio, for local use.
 """
 import hashlib
 import json
@@ -208,6 +209,31 @@ def build_mcp_app():  # noqa: ANN201 - arcade_mcp_server is optional
         return call(_env_ctx(context.user_id or ""), "propose_cut", app=app, permset=permset, reason=reason)
 
     return mcp
+
+
+def worker_app():  # noqa: ANN201
+    """The tool server Arcade calls (``lpa worker``): only the ``/worker/*`` routes, which check the JWT Arcade signs
+    with ARCADE_WORKER_SECRET. arcade-mcp-server 1.34.0 always mounts a plain ``/mcp`` route beside them with no
+    sign-in (and ``/docs``); it has no setting to turn that off, so every path outside ``/worker/`` answers 404 here."""
+    from arcade_mcp_server.worker import create_arcade_mcp
+
+    if not os.environ.get("ARCADE_WORKER_SECRET"):
+        raise RuntimeError("ARCADE_WORKER_SECRET is not set; without it the tool server would answer anyone")
+    mcp = build_mcp_app()
+    inner = create_arcade_mcp(catalog=mcp._catalog, mcp_settings=mcp._mcp_settings)   # what mcp.run(http) builds
+    if not any(getattr(r, "path", "").startswith("/worker/") for r in inner.routes):
+        raise RuntimeError("the worker routes did not load, so the tool server will not start")
+
+    async def only_worker(scope, receive, send):  # noqa: ANN001, ANN202
+        if scope["type"] == "lifespan" or (scope["type"] == "http" and scope["path"].startswith("/worker/")):
+            return await inner(scope, receive, send)
+        if scope["type"] == "http":
+            from starlette.responses import JSONResponse
+            return await JSONResponse({"error": "not found"}, status_code=404)(scope, receive, send)
+        # anything else (a websocket) is closed unanswered
+        await send({"type": "websocket.close", "code": 1008})
+
+    return only_worker
 
 
 if __name__ == "__main__":

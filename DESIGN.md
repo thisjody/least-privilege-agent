@@ -36,7 +36,7 @@ src/lpa/
   gateway/core.py    gate_call(): the one function both the hooks and the in-repo test path call [part G]
   agent/tools.py, agent/run.py   arcade-mcp tools + Claude Agent SDK runner [part G]
   web/app.py, web/templates/     server-rendered dashboard            [part W: dashboard]
-  cli.py         lpa seed | propose | decide | auto | serve | hooks | verify | reconcile [integration, Er]
+  cli.py         lpa seed | propose | decide | auto | serve | hooks | worker | verify | reconcile [integration, Er]
 ```
 
 ## Contracts (code against these exactly; don't change one without telling Er)
@@ -104,7 +104,8 @@ src/lpa/
 - `agent/tools.py` defines four arcade-mcp tools: `list_grants`, `usage_summary`, `list_groups` (read only, class-level summaries), and `propose_cut(app, permset, reason)`.
   - `propose_cut` writes proposals by calling `rules.candidates` for that class and stores them, with one `propose` receipt per class (subject = class id, data = grant count + evidence summary).
   - There is NO apply tool.
-- `agent/run.py` runs a Claude Agent SDK agent with those tools. Model ids come from env. The test path runs the tools directly, with no model.
+- `agent/run.py` runs a Claude Agent SDK agent with those tools. Model ids come from env. By default each call is Arcade `tools.execute` for `Lpa.<Tool>` with `user_id` = the person, so it passes Arcade's hooks and lands on `lpa worker`; any refusal or failure is a tool error to the model, never a success. `--direct` runs them in-process through `tools.call`. The test path runs the tools directly, with no model.
+- `tools.worker_app()` (`lpa worker`) serves only `/worker/*`; the plain `/mcp` route arcade-mcp-server always adds answers 404.
 
 ### Part W: dashboard
 - `web.app.create_app(eng, chain, adapter, *, today) -> Starlette`. It is server-rendered with Jinja2 and has no SPA and no JS framework.

@@ -149,12 +149,19 @@ def policy_init(db, today, org, out, user, withhold):
 @today_opt
 @click.option("--agent/--no-agent", default=False, help="Let the Claude agent choose classes (needs the agent extra).")
 @click.option("--as-user", default="admin", show_default=True, help="The person the agent acts for.")
-def propose(db, today, agent, as_user):
-    """Propose removals. Without --agent, proposes every class the rules find (same tool, no model)."""
+@click.option("--direct", is_flag=True, help="With --agent: run the tools in this process instead of through Arcade.")
+def propose(db, today, agent, as_user, direct):
+    """Propose removals. Without --agent, proposes every class the rules find (same tool, no model).
+    With --agent, the model's tool calls go through Arcade (ARCADE_API_KEY) unless --direct is given."""
     eng, chain = _ctx(db)
     if agent:
         from lpa.agent import run
-        click.echo(run.run(eng, chain, user=as_user, today=_today(today)))
+        try:
+            via, summary = run.run(eng, chain, user=as_user, today=_today(today), direct=direct)
+        except run.NotConfigured as e:
+            raise click.ClickException(str(e))
+        click.echo(f"tools ran {via}")
+        click.echo(summary)
         return
     from lpa.agent import tools
     click.echo(json.dumps(tools.propose_all(eng, chain, user=as_user, today=_today(today))))
@@ -215,8 +222,29 @@ def hooks(db, host, port):
     """Run the Arcade Contextual Access webhook server (needs LPA_HOOK_TOKEN)."""
     import uvicorn
     from lpa.gateway.hooks import create_app
+    import logging
+    log = logging.getLogger("lpa.hooks")   # one line per hook request, with its time
+    log.setLevel(logging.INFO)
+    if not log.handlers:
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        log.addHandler(h)
     eng, chain = _ctx(db)
     uvicorn.run(create_app(eng, chain), host=host, port=port)
+
+
+@main.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=8002, show_default=True)
+def worker(host, port):
+    """Run the tool server Arcade calls (needs ARCADE_WORKER_SECRET and the agent extra). Only /worker/* answers."""
+    import uvicorn
+    from lpa.agent.tools import worker_app
+    try:
+        app = worker_app()
+    except RuntimeError as e:
+        raise click.ClickException(str(e))
+    uvicorn.run(app, host=host, port=port, lifespan="on")
 
 
 @main.command("export")

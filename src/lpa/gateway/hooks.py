@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Callable
 
 from sqlalchemy.engine import Engine
@@ -117,13 +118,19 @@ def create_app(eng: Engine, chain: Chain, authz: Authorizer | None = None, *, to
 
     def hook(fn: Callable[[dict[str, Any]], dict[str, Any]], fail: Callable[[str], JSONResponse]):
         async def handle(req: Request) -> JSONResponse:
+            t0 = time.perf_counter()
             if not authed(req):
                 return JSONResponse({"error": "not authorized", "code": "CHECK_FAILED"}, status_code=401)
             try:
-                return JSONResponse(await run_in_threadpool(fn, await body(req)))
+                out = await run_in_threadpool(fn, await body(req))
+                resp = JSONResponse(out)
+                log.info("hook %s answered %s in %.2f ms", req.url.path, out.get("code") or next(iter(out), "-"),
+                         (time.perf_counter() - t0) * 1000)
             except Exception as e:  # noqa: BLE001 - any error is a deny
-                log.warning("hook %s denied on error: %r", req.url.path, e)
+                log.warning("hook %s denied on error after %.2f ms: %r", req.url.path,
+                            (time.perf_counter() - t0) * 1000, e)
                 return fail(f"the request could not be checked ({type(e).__name__}), so it is denied")
+            return resp
         return handle
 
     def check_failed(msg: str) -> JSONResponse:
