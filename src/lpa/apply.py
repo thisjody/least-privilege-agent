@@ -52,6 +52,10 @@ def _changes(c: Connection, cid: str) -> list[dict]:
                                        .order_by(CH.grant_id)).mappings()]
 
 
+def _app(cid: str) -> str:
+    return cid.split("|", 1)[0]
+
+
 def _permset(cid: str) -> str:
     return ClassKey.parse(cid).permset
 
@@ -77,6 +81,8 @@ def _authority(c: Connection, cid: str) -> dict | None:
     if row is None:
         return None
     if row["route"] == "auto" and row["state"] == "pending":
+        if _app(cid) in store.provisioning_apps(c):
+            return None   # provisioning turned on since decide: never automatic
         if clears(store.get_template(c, _permset(cid)), row) is None:
             return {"basis": "template", "evidence_hash": row["evidence_hash"], "except": [], "row": row}
         return None
@@ -152,6 +158,16 @@ def _settle_apply(eng: Engine, chain: Chain, adapter: Adapter, ch: dict) -> str:
     except Exception:   # any adapter failure: the outcome is unknown, ask again later
         return "in_flight"
     if still_there:
+        # nothing was removed yet: finish only if what allowed it still does (an undo, a template switched off or
+        # provisioning turned on since withdraws it); otherwise close the intent with nothing removed
+        with store.tx(eng) as c:
+            auth = _authority(c, ch["class_id"])
+            if auth is None or ch["grant_id"] in auth["except"]:
+                chain.append("denied", actor=SYSTEM, subject=ch["grant_id"], idem=f"cancel:{intent['id']}", conn=c,
+                             data={"action": "apply", "intent": intent["id"], "class_id": ch["class_id"],
+                                   "reason": "what allowed this removal no longer does, so it was not made"})
+                c.execute(store.changes.delete().where(CH.grant_id == ch["grant_id"], CH.done.is_(None)))
+                return "cancelled"
         return _finish_apply(eng, chain, adapter, ch["grant_id"], intent, SYSTEM)
     # the change happened and its record didn't: remove is idempotent, so this only writes the record
     with store.tx(eng) as c:
@@ -168,12 +184,13 @@ def _settle_apply(eng: Engine, chain: Chain, adapter: Adapter, ch: dict) -> str:
 # ---- one grant: undo -----------------------------------------------------------------------------------------
 
 def _undo_one(eng: Engine, chain: Chain, adapter: Adapter, ch: dict, actor: dict) -> str:
-    """'restored' | 'in_flight' | 'skipped'."""
+    """'restored' | 'cancelled' | 'in_flight' | 'skipped'."""
     if ch["undo_done"]:
         return "skipped"
     if ch["done"] is None:
-        if _settle_apply(eng, chain, adapter, ch) != "applied":
-            return "in_flight"
+        res = _settle_apply(eng, chain, adapter, ch)   # the class is undone by now, so a removal not yet made is
+        if res != "applied":                           # cancelled, never made just to be put back
+            return res
         with eng.connect() as c:
             ch = dict(c.execute(select(store.changes).where(CH.grant_id == ch["grant_id"])).mappings().one())
     if ch["undo_intent"] is None:
@@ -264,6 +281,10 @@ def _cap_used(eng: Engine, permset: str, day: str) -> int:
     return n
 
 
+PROVISIONING_NOW = ("this app has provisioning on now, so removing access could delete the account in it; "
+                    "it never goes automatically")
+
+
 def run_auto(eng: Engine, chain: Chain, adapter: Adapter, *, today: date) -> dict:
     day = today.isoformat()
     out: dict[str, Any] = {"classes": 0}
@@ -275,7 +296,8 @@ def run_auto(eng: Engine, chain: Chain, adapter: Adapter, *, today: date) -> dic
         cid, ps = row["id"], _permset(row["id"])
         with eng.connect() as c:
             t = store.get_template(c, ps)
-        why = clears(t, row)
+            pushes = _app(cid) in store.provisioning_apps(c)
+        why = PROVISIONING_NOW if pushes else clears(t, row)
         if why is not None:
             chain.append("denied", actor=SYSTEM, subject=cid, idem=f"held:{cid}:{row['evidence_hash']}:{day}",
                          data={"action": "apply", "reason": why})
@@ -351,7 +373,7 @@ def undo(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, by: str)
         c.execute(update(store.classes).where(C.id == class_id).values(state="undone"))
         template_off = False
         t = store.get_template(c, _permset(class_id))
-        if row["route"] == "auto" and row["state"] != "undone" and t is not None and t.auto:
+        if _went_auto(c, class_id) and row["state"] != "undone" and t is not None and t.auto:
             store.put_template(c, replace(t, auto=False))
             chain.append("template_edit", actor=actor, subject=t.permset, idem=f"drift:{class_id}", conn=c,
                          data={"permset": t.permset, "changed": {"auto": [True, False]}, "class_id": class_id,
@@ -360,6 +382,15 @@ def undo(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, by: str)
     out: dict[str, Any] = {"ok": True, "template_off": template_off}
     _undo_class(eng, chain, adapter, class_id, actor, out)
     return out
+
+
+def _went_auto(c: Connection, cid: str) -> bool:
+    """Whether any grant in this class was removed automatically (by its template), whatever its route is now."""
+    for ch in _changes(c, cid):
+        intent = c.execute(select(R.doc).where(R.id == ch["intent"])).scalar()
+        if intent and json.loads(intent)["body"]["data"].get("basis") == "template":
+            return True
+    return False
 
 
 def _undo_class(eng: Engine, chain: Chain, adapter: Adapter, cid: str, actor: dict, out: dict) -> None:

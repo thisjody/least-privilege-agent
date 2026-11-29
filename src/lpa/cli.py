@@ -167,6 +167,15 @@ def propose(db, today, agent, as_user, direct):
     click.echo(json.dumps(tools.propose_all(eng, chain, user=as_user, today=_today(today))))
 
 
+def _fresh_adapter(eng, org):
+    """The adapter, after re-reading each Okta app's provisioning (the fake org has none)."""
+    adapter = _adapter(eng, org)
+    if org == "okta":
+        with store.tx(eng) as c:
+            adapter.store_apps(c)
+    return adapter
+
+
 @main.command()
 @db_opt
 @today_opt
@@ -177,9 +186,7 @@ def decide(db, today, org):
     from lpa import decide as decide_mod
     eng, chain = _ctx(db)
     if org == "okta":
-        adapter = _adapter(eng, org)
-        with store.tx(eng) as c:
-            adapter.store_apps(c)
+        _fresh_adapter(eng, org)
     out = decide_mod.decide(eng, chain, today=_today(today))
     for d in out:
         click.echo(f"{d.route:5} {d.severity:4} {d.replay.k:>4} of {d.replay.n:<5} {d.key.id()}  {d.why}")
@@ -190,10 +197,12 @@ def decide(db, today, org):
 @today_opt
 @adapter_opt
 def auto(db, today, org):
-    """Apply every class its template trusts (up to each daily cap)."""
+    """Apply every class its template trusts (up to each daily cap). With --org okta it first re-reads which apps have
+    provisioning on, so an app that turned it on since decide is never changed automatically."""
     from lpa import apply
     eng, chain = _ctx(db)
-    click.echo(json.dumps(apply.run_auto(eng, chain, _adapter(eng, org), today=_today(today))))
+    adapter = _fresh_adapter(eng, org)
+    click.echo(json.dumps(apply.run_auto(eng, chain, adapter, today=_today(today))))
 
 
 @main.command()
@@ -203,7 +212,7 @@ def reconcile(db, org):
     """Finish any change a crash left half done. Safe to run any number of times."""
     from lpa import apply
     eng, chain = _ctx(db)
-    click.echo(json.dumps(apply.reconcile(eng, chain, _adapter(eng, org))))
+    click.echo(json.dumps(apply.reconcile(eng, chain, _fresh_adapter(eng, org))))
 
 
 @main.command()

@@ -299,3 +299,17 @@ def test_new_candidates_after_an_answer_form_a_new_batch(eng):
     again = {d.cid for d in run(eng, chain)}
     assert "X|P|unused#2" in again and "X|P|unused#3" not in again     # the open batch is reused, not multiplied
     assert verify(chain.all(), chain.signer.public_key) == []
+
+
+def test_an_undo_part_way_releases_the_grants_it_never_changed(eng):
+    """Undoing 500 removals of a 17,000-grant class must not quietly settle the other 16,500: they are proposed
+    again (under the template as it is now). The grants the undo put back are answered and never proposed again."""
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:                     # ga was removed and put back; gf was never touched
+        c.execute(store.changes.insert().values(grant_id="ga", class_id="X|P|unused", intent="i", done="d",
+                                                prior="{}", undo_intent="ui", undo_done="ud"))
+        c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="undone"))
+    out = {d.cid: d for d in run(eng, chain)}
+    assert "X|P|unused" not in out and out["X|P|unused#2"].grant_ids == ("gf",)

@@ -448,3 +448,16 @@ def test_a_clock_step_back_does_not_stop_the_full_check(world, as_user, fake_app
     _tamper(eng, 0)
     clock[0] += 61
     assert "Check failed" in cl.get("/record").text
+
+
+def test_a_card_lists_only_accounts_still_open(world, as_user, fake_apply):
+    """A class that went automatically before it became a card keeps those removals; the card doesn't offer them
+    as if the approver's answer could keep them."""
+    eng, chain = world
+    with store.tx(eng) as c:
+        c.execute(insert(store.changes), [dict(grant_id=f"jira-{i:02d}", class_id="jira|write|inactive_user",
+                                               intent=f"i{i}", done=f"d{i}", prior="{}") for i in range(2)])
+    page = as_user("alice").get("/cards?all=jira|write|inactive_user").text
+    assert "2 accounts in this group were already removed automatically" in page
+    assert "jira-00" not in page and "jira-02" in page
+    assert "from 10 accounts" in page

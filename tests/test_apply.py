@@ -302,3 +302,79 @@ def test_the_group_name_itself_is_not_a_login(tmp_path):
     res = apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="group:iam-approvers", evidence_hash=h,
                         answer="approved")
     assert not res["ok"]
+
+
+# ---- fixes from the blind review of 915fe6f ---------------------------------------------------------------------
+
+class Refuses(FakeOrg):
+    """remove fails without taking effect (a 503) for the chosen grants, until they are cleared."""
+    refuse: set = set()
+
+    def remove(self, grant):
+        if grant.id in self.refuse:
+            self.calls["remove"] += 1
+            raise AdapterError("503: nothing changed")
+        return super().remove(grant)
+
+
+def test_undo_never_makes_a_removal_that_had_not_happened(w):
+    """A removal left in flight (the org refused it) is cancelled by undo, not made and then put back: on an app with
+    provisioning, making it could delete the account undo exists to protect."""
+    from lpa.receipts import verify
+    org = Refuses(w.eng)
+    org.refuse = {"c1"}
+    h = class_row(w.eng, C2)["evidence_hash"]
+    apply.approve(w.eng, w.chain, org, class_id=C2, approver="bob", evidence_hash=h, answer="approved")
+    assert changes(w)["c1"]["done"] is None and present(w.eng)["c1"]
+    org.refuse = set()                                    # the org would accept it now
+    res = apply.undo(w.eng, w.chain, org, class_id=C2, by="bob")
+    assert res["ok"] and res.get("cancelled") == 1 and res["restored"] == 2
+    assert org.effective[("remove", "c1")] == 0 and present(w.eng)["c1"]
+    assert "c1" not in changes(w)
+    assert any(r["body"]["data"].get("intent") for r in by_kind(w.chain, "denied"))
+    assert apply.reconcile(w.eng, w.chain, org) == {} or org.effective[("remove", "c1")] == 0
+    assert verify(w.chain.all(), w.chain.signer.public_key) == []
+
+
+def test_reconcile_cancels_an_automatic_removal_whose_template_was_switched_off(w):
+    org = Refuses(w.eng)
+    org.refuse = {"a2"}
+    apply.run_auto(w.eng, w.chain, org, today=D0)
+    assert changes(w)["a2"]["done"] is None
+    with store.tx(w.eng) as c:
+        store.put_template(c, Template(**{**TEMPLATES["P1"].__dict__, "auto": False}))
+    org.refuse = set()
+    assert apply.reconcile(w.eng, w.chain, org).get("apply_cancelled") == 1
+    assert org.effective[("remove", "a2")] == 0 and present(w.eng)["a2"]
+
+
+def test_reconcile_still_finishes_a_removal_that_is_still_allowed(w):
+    org = Refuses(w.eng)
+    org.refuse = {"a2"}
+    apply.run_auto(w.eng, w.chain, org, today=D0)
+    org.refuse = set()
+    assert apply.reconcile(w.eng, w.chain, org).get("apply_applied") == 1 and not present(w.eng)["a2"]
+
+
+def test_undo_turns_auto_off_for_a_class_that_went_auto_and_was_then_re_routed(w):
+    """Whether a class went automatically comes from its record, not from its route today."""
+    apply.run_auto(w.eng, w.chain, w.org, today=D0)       # a1..a3 removed by the template (cap 3)
+    with store.tx(w.eng) as c:                            # new evidence re-routes the open class to a card
+        c.execute(store.classes.update().where(store.classes.c.id == A1).values(route="card"))
+    res = apply.undo(w.eng, w.chain, w.org, class_id=A1, by="ann")
+    assert res["ok"] and res["template_off"] and res["restored"] == 3
+    with w.eng.connect() as c:
+        assert store.get_template(c, "P1").auto is False
+
+
+def test_an_app_that_turns_provisioning_on_is_never_changed_automatically(w):
+    """Provisioning is read again at apply time, not only when the class was decided."""
+    with store.tx(w.eng) as c:
+        store.put_app(c, "app1", provisioning=True)
+    out = apply.run_auto(w.eng, w.chain, w.org, today=D0)
+    assert all(present(w.eng)[g] for g in ("a1", "a2", "a3", "a4"))
+    assert not present(w.eng)["b1"]                       # other apps still go
+    held = [r for r in by_kind(w.chain, "denied") if r["body"]["subject"] == A1]
+    assert held and "provisioning" in held[0]["body"]["data"]["reason"] and out.get("held")
+    with w.eng.connect() as c:
+        assert apply._authority(c, A1) is None            # so reconcile and every other path refuse it too

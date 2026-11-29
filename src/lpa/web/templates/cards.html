@@ -14,6 +14,7 @@
     <span class="count">{{ c.grant_ids|length|plural("account") }}</span>
   </header>
   <p class="lede">{{ c.sentence }}</p>
+  {% if c.already_removed %}<p class="warn">{{ c.already_removed|plural("account") }} in this group were already removed automatically before it became a card. They aren't part of this answer; Undo on Applied puts them back.</p>{% endif %}
   <p class="safety {{ 'ok' if c.safe else 'warn' }}">{{ c.safety }}</p>
   <p class="why">{{ c.why }}</p>
   {% if c.provisioning %}<p class="warn" role="alert"><strong>Warning:</strong> {{ c.warning or "Removing this may delete the account in the app; undo can't restore its data." }}</p>{% endif %}

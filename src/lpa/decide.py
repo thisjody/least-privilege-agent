@@ -132,21 +132,24 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
     (pending) class replaces its row. An open class keeps the grants already removed under it (so a class part-way
     through its daily cap keeps its record) and is withdrawn only when it has no grants left at all. An answered
     class (any state but pending) is final and left alone, and is not in the result; its grants are never proposed
-    again (a rejection sticks). Grants that become candidates later form a new batch of the same key, ``<key>#N``."""
+    again (a rejection sticks), except that an undone class releases the grants it never changed. Grants that become candidates later form a new batch of the same key, ``<key>#N``."""
     with eng.connect() as c:
         live = {(p.grant_id, p.reason) for p in rules.candidates(c, today=today)}
         props = [p for p in store.all_proposals(c) if (p.grant_id, p.reason) in live]
         rows = c.execute(select(store.classes.c.id, store.classes.c.state, store.classes.c.grant_ids)).all()
         states = {cid: st for cid, st, _ in rows}
         final = {cid for cid, st in states.items() if st != "pending"}
-        answered = {g for cid, st, gids in rows if st != "pending" for g in json.loads(gids)}
+        applied: dict[str, set[str]] = defaultdict(set)
+        for gid, cid in c.execute(select(store.changes.c.grant_id, store.changes.c.class_id)):
+            applied[cid].add(gid)
+        # an answer is final for its grants; an undo answers only the grants it put back, so a class undone
+        # part-way through leaves its untouched grants free to be proposed again (under the template as it is now)
+        answered = {g for cid, st, gids in rows if st != "pending"
+                    for g in (applied[cid] if st == "undone" else json.loads(gids))}
         open_row = {ClassKey.parse(cid): cid for cid, st in states.items() if st == "pending"}
         batches: dict[ClassKey, int] = defaultdict(int)
         for cid in states:
             batches[ClassKey.parse(cid)] += 1
-        applied: dict[str, set[str]] = defaultdict(set)
-        for gid, cid in c.execute(select(store.changes.c.grant_id, store.changes.c.class_id)):
-            applied[cid].add(gid)
         groups: dict[ClassKey, set[str]] = defaultdict(set)
         kinds = dict(c.execute(select(store.users.c.id, store.users.c.kind)).all())
         grants = {r["id"]: store.row_to_grant(r) for r in c.execute(select(store.grants)).mappings()}

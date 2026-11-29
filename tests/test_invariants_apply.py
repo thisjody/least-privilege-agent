@@ -41,6 +41,7 @@ class ApplyMachine(RuleBasedStateMachine):
         self.keep: dict[str, set[str]] = {cid: set() for cid in SPEC}
         self.frozen: dict[str, set[str]] = {cid: set() for cid in SPEC}   # intents a class may have once not allowed
         self.refreshes = 0
+        self.removes_at_undo: dict[str, int] = {}   # removals the org had made in a class when it was undone
 
     def teardown(self) -> None:
         self.eng.dispose()
@@ -66,6 +67,9 @@ class ApplyMachine(RuleBasedStateMachine):
         for cid in before:
             if not self.allowed_now(cid):
                 self.frozen[cid] = self.intents_of(cid)
+
+    def removes(self, cid: str) -> int:
+        return sum(self.org.effective[("remove", g)] for g in SPEC[cid].gids)
 
     def authorized(self) -> set[str]:
         return {cid for cid in SPEC if self.allowed_now(cid)}
@@ -115,6 +119,7 @@ class ApplyMachine(RuleBasedStateMachine):
     def undo(self, cid, by):
         ok = self.state[cid] in ("pending", "approved", "approved_except", "undone") and bool(self.intents_of(cid))
         before = self.authorized()
+        removed_before = self.removes(cid)
         try:
             res = apply.undo(self.eng, self.chain, self.org, class_id=cid, by=by)
             assert res["ok"] == ok, (res, ok)
@@ -123,6 +128,8 @@ class ApplyMachine(RuleBasedStateMachine):
         if ok:
             if SPEC[cid].route == "auto" and self.state[cid] != "undone":
                 self.auto_on[cid.split("|")[1]] = False      # the drift guard
+            if self.state[cid] != "undone":
+                self.removes_at_undo[cid] = removed_before
             self.state[cid] = "undone"
         self.freeze_lost(before)
 
@@ -145,6 +152,8 @@ class ApplyMachine(RuleBasedStateMachine):
             b = r["body"]
             if b["kind"] in ("apply_intent", "apply_done", "undo_intent", "undo_done"):
                 per.setdefault(b["subject"], Counter())[b["kind"]] += 1
+            elif b["kind"] == "denied" and b["data"].get("intent"):   # an intent closed with nothing removed
+                per.setdefault(b["subject"], Counter())["cancelled"] += 1
         return rs, per
 
     @invariant()
@@ -160,11 +169,11 @@ class ApplyMachine(RuleBasedStateMachine):
             n = per.get(g, Counter())
             ai, ad, ui, ud = n["apply_intent"], n["apply_done"], n["undo_intent"], n["undo_done"]
             assert ai <= 1 and ad <= ai and ui <= ad and ud <= ui, (g, n)
-            apply_open, undo_open = ai == 1 and ad == 0, ui == 1 and ud == 0
+            apply_open, undo_open = ai == 1 and ad == 0 and not n["cancelled"], ui == 1 and ud == 0
             if not here:
                 assert (ad == 1 and ud == 0) or apply_open or undo_open, (g, n)
             else:
-                assert ai == 0 or apply_open or ud == 1 or undo_open, (g, n)
+                assert ai == 0 or apply_open or ud == 1 or undo_open or n["cancelled"], (g, n)
             # never double-applied, and the record never claims a change that didn't happen
             assert eff[("remove", g)] <= 1 and eff[("restore", g)] <= 1, (g, eff)
             assert eff[("remove", g)] <= ai and eff[("restore", g)] <= ui
@@ -194,6 +203,13 @@ class ApplyMachine(RuleBasedStateMachine):
                 assert b["data"]["basis"] == "template"
 
     @invariant()
+    def undo_never_removes(self):
+        """Once a class is undone, the org never removes another of its grants: a removal still in flight is
+        cancelled, never made just to be put back."""
+        for cid, n in self.removes_at_undo.items():
+            assert self.removes(cid) == n, (cid, n, self.removes(cid))
+
+    @invariant()
     def daily_cap_holds(self):
         n = Counter()
         for r in self.chain.all():
@@ -207,7 +223,8 @@ class ApplyMachine(RuleBasedStateMachine):
         rs, per = self.record()
         world = present(self.eng)
         for g, n in per.items():
-            assert n["apply_intent"] == n["apply_done"] and n["undo_intent"] == n["undo_done"], (g, n)
+            assert n["apply_intent"] == n["apply_done"] + n["cancelled"] and n["undo_intent"] == n["undo_done"], (g, n)
+            assert n["cancelled"] <= 1 and not (n["cancelled"] and n["apply_done"]), (g, n)
         assert sum(v for (op, _), v in self.org.effective.items() if op == "remove") == \
             sum(n["apply_done"] for n in per.values())
         assert sum(v for (op, _), v in self.org.effective.items() if op == "restore") == \

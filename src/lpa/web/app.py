@@ -169,13 +169,18 @@ MAX_GROUPS = 200   # kept from the groups claim at sign-in; the session cookie s
 
 
 def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) -> dict:
-    ids = cl["grant_ids"]
+    ch = store.changes.c
+    # a class that went automatically before it became a card keeps those removals; they aren't the approver's
+    # to answer (Undo on Applied puts them back), so the card lists only the accounts still open
+    removed = set(c.execute(select(ch.grant_id).where(ch.class_id == cl["id"])).scalars())
+    ids = [i for i in cl["grant_ids"] if i not in removed]
     shown = _grant_rows(c, ids if show_all else ids[:SAMPLE])
     key, t = cl["key"], cl["template"]
     window = next((r["window"] for r in shown if r["window"]), 90)
     reason = REASON.get(key.reason, "are proposed for removal ({r})").format(w=window, r=key.reason)
     safety, safe = replay_line(cl["replay"])
     return dict(cl, risk=RISK[cl["severity"]], safety=safety, safe=safe, shown=shown, more=len(ids) > len(shown),
+                already_removed=len(removed),
                 sentence=f"Remove {key.permset} access to {key.app} from {_plural(len(ids), 'account')} "
                          f"that {reason}.",
                 approver=t.approver if t else None, can_act=is_approver(t, user, groups))
