@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
-# The five-minute demo on the synthetic org, from nothing. Leaves the dashboard running on http://127.0.0.1:8000.
-#   scripts/demo.sh [workdir]          (default ./demo; removed and recreated)
+# The two-minute demo on the synthetic org, from nothing. Leaves the dashboard running on http://127.0.0.1:8000.
+#   scripts/demo.sh [workdir]                     (default ./demo; removed and recreated)
+#   scripts/demo.sh --serve-as USER [workdir]     reopen an existing demo's dashboard as USER (an approver)
 # Uses the local fake org. Nothing leaves this machine unless you set OKTA_* and pass --org okta yourself.
 set -euo pipefail
-dir=${1:-demo}; today=${LPA_TODAY:-2026-11-26}
+command -v uv >/dev/null || { echo "uv is not on your PATH: see https://docs.astral.sh/uv/" >&2; exit 1; }
+serve_as=""
+if [ "${1:-}" = "--serve-as" ]; then serve_as=${2:?usage: scripts/demo.sh --serve-as USER [workdir]}; shift 2; fi
+dir=${1:-demo}; today=${LPA_TODAY:-2026-11-26}; here=$PWD
+if [ -n "$serve_as" ]; then
+  [ -s "$dir/lpa.db" ] || { echo "no demo in $dir yet: run scripts/demo.sh first" >&2; exit 1; }
+  cd "$dir"
+  export LPA_DB="sqlite:///$PWD/lpa.db" LPA_KEY="$PWD/lpa_key.pem" LPA_TUPLES="$PWD/policy.tuples"
+  echo "== dashboard as $serve_as (Ctrl-C to stop)"
+  LPA_DEV_USER=$serve_as exec uv run --project "$here" lpa serve --today "$today"
+fi
 rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"
 export LPA_DB="sqlite:///$PWD/lpa.db" LPA_KEY="$PWD/lpa_key.pem" LPA_TUPLES="$PWD/policy.tuples"
-lpa=(uv run --project "$OLDPWD" lpa)
+lpa=(uv run --project "$here" lpa)
 
 echo "== 1. seed the org"
 "${lpa[@]}" seed --today "$today"
@@ -28,5 +39,5 @@ echo "== 5. export the signed record and check it offline"
 
 [ -n "${LPA_NO_SERVE:-}" ] && exit 0
 echo "== dashboard: approve a card, undo an automatic class, see the record (Ctrl-C to stop)"
-echo "   sign in as the approver shown on each card, e.g.  LPA_DEV_USER=security.lead"
+echo "   it opens as finance.lead; to act as another approver: scripts/demo.sh --serve-as <approver shown on the page>"
 LPA_DEV_USER=${LPA_DEV_USER:-finance.lead} "${lpa[@]}" serve --today "$today"

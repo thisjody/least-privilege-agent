@@ -13,6 +13,8 @@ Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes 
 
 ## Run the demo (about 2 minutes, no accounts needed)
 
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) on your PATH.
+
 ```
 uv sync --extra web
 scripts/demo.sh            # seeds the org, proposes, decides, applies, checks the record, starts the dashboard
@@ -33,18 +35,25 @@ What one run looks like (today = 2026-11-26, seed 7):
   - Quarterly service jobs: *"5 of 5 past cases would have broken"*.
   - Salesforce read access: *"6 of 8,495 past cases would have broken"*, inside the limit, but Salesforce has provisioning on, so removing the assignment could delete the account there. It never goes automatically, and the card says why.
 
-Then, in the dashboard (http://127.0.0.1:8000):
+Then, in the dashboard (http://127.0.0.1:8000). There is no sign-in in the demo: it opens as `finance.lead`, the
+approver of the tax-prep card, and only a permission set's approver can act on it.
 1. Approve a card, or approve all but the accounts you uncheck.
-2. Undo an automatic class. Everything comes back, and that template stops going automatically.
+2. Undo an automatic class. **Applied** names each one's approver. Stop the dashboard and reopen the same demo as
+   one of them with `scripts/demo.sh --serve-as it.lead`, then undo. Everything comes back, and that template stops
+   going automatically.
 3. Open **Record** and see the check line.
 
-To check a record offline:
+The demo already checked its record offline (step 5, in `demo/`). To do it yourself:
 ```
-lpa export record.jsonl
-lpa verify record.jsonl record.jsonl.pub.pem
+cd demo
+export LPA_DB=sqlite:///$PWD/lpa.db LPA_KEY=$PWD/lpa_key.pem
+uv run --project .. lpa export record.jsonl
+uv run --project .. lpa verify record.jsonl record.jsonl.pub.pem
 ```
+(`lpa` commands read the record from `LPA_DB`, which defaults to `./lpa.db`; run them with `uv run lpa`, or activate
+`.venv`.)
 
-A signature proves who wrote the record, not that the key holder didn't rewrite it and sign it again. So `lpa anchor <dir or gs://bucket/prefix>` (run it on a schedule) writes the latest record id where the key holder can add but not change or delete: a bucket owned by whoever checks the record, with the writer given only create and read. Then `lpa verify ... --anchors <downloaded anchors>` also fails if any anchored record changed or the record got shorter.
+A signature proves who wrote the record, not that the key holder didn't rewrite it and sign it again. So `lpa anchor <dir or gs://bucket/prefix>` (run it on a schedule; for `gs://`, set `LPA_ANCHOR_TOKEN` to an access token for the writer) writes the latest record id where the key holder can add but not change or delete: a bucket owned by whoever checks the record, with the writer given only create and read. Then `lpa verify ... --anchors <downloaded anchors>` also fails if any anchored record changed or the record got shorter.
 
 ## Parts
 
@@ -60,7 +69,8 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 | `importers/okta_syslog.py` | Loads Okta sign-in history: a year from your System Log archive, then a daily read of the live log. |
 | `importers/cloudtrail.py` | Loads a real org's activity from CloudTrail logs, as a second source beside the synthetic one. |
 
-Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
+Storage is SQLite by default (created readable by its owner only); set `LPA_DB` to a Postgres URL for Postgres
+(`uv sync --extra postgres`).
 
 ## Against a real Okta org and Arcade
 
@@ -70,14 +80,17 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
   - **Apps with provisioning on never go automatically.** When Okta pushes changes into an app, removing the assignment can delete the account and its data there, and undo can't restore them. The adapter reads each app's provisioning features, and treats an app it can't read as on. Those classes are always a card, with that warning.
   - Usage comes from successful single sign-ons in the System Log, which Okta keeps for 90 days.
   - `scripts/okta_fixtures.py` builds a small `lpa-test-*` world in a test org; `--signins` signs some of its users in, so there is real usage to read; `--teardown` removes all of it.
+- **Dashboard sign-in:** an Okta OIDC web app. Set `OKTA_ORG_URL`, `OKTA_CLIENT_ID`, `OKTA_CLIENT_SECRET`,
+  `LPA_BASE_URL` (the dashboard's own address; it answers on no other host name) and `LPA_SESSION_SECRET` (32 or more
+  characters). A sign-in lasts an hour, then Okta is asked again.
 - **Approvers:** a template's approver is one person's Okta login, or `group:<name>` for anyone in that Okta group. The group comes from the ID token's `groups` claim, so give the dashboard's Okta app a groups claim filter that includes it.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
   - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
 - **The person's side:** set `LPA_ORG=okta` (with the same Okta settings) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
-- **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080, loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`.
+- **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080 with a preshared key (kept in a file only its owner can read), loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`, including `OPENFGA_API_TOKEN_FILE`.
 - **Arcade:** run `lpa worker` (the tool server, with `ARCADE_WORKER_SECRET`; it answers only Arcade's signed `/worker/*` requests) and `lpa hooks` (with `LPA_HOOK_TOKEN`), each behind HTTPS. In the Arcade dashboard, add the worker as a server, and under Contextual Access create a webhook extension pointing at the hooks, with Bearer auth and every hook set to **Fail closed**. `scripts/live_arcade_check.sh` checks the whole path.
-- **The agent:** `lpa propose --agent`, with `ARCADE_API_KEY` and a Claude credential (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`) set. Every tool call the model makes goes through Arcade, so Arcade's hooks check it before our tool server runs it. `--direct` runs the tools in-process instead, still checked by the same policy, without Arcade.
+- **The agent:** `uv sync --extra agent`, then `lpa propose --agent`, with `ARCADE_API_KEY` and a Claude credential set (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, read by the Claude Agent SDK; the model is `LPA_MODEL`, default `claude-sonnet-5-5`). Every tool call the model makes goes through Arcade, so Arcade's hooks check it before our tool server runs it. `--direct` runs the tools in-process instead, still checked by the same policy, without Arcade.
 
 ## What's guaranteed, and how it's checked
 
