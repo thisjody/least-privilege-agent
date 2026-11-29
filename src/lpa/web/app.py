@@ -180,7 +180,7 @@ def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) 
     reason = REASON.get(key.reason, "are proposed for removal ({r})").format(w=window, r=key.reason)
     safety, safe = replay_line(cl["replay"])
     return dict(cl, risk=RISK[cl["severity"]], safety=safety, safe=safe, shown=shown, more=len(ids) > len(shown),
-                already_removed=len(removed),
+                already_removed=len(removed), open_ids=ids,
                 sentence=f"Remove {key.permset} access to {key.app} from {_plural(len(ids), 'account')} "
                          f"that {reason}.",
                 approver=t.approver if t else None, can_act=is_approver(t, user, groups))
@@ -282,7 +282,11 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             return back("/cards")
         except_ids: tuple[str, ...] = ()
         if ans == "approved_except":
-            in_class, shown = json.loads(row["grant_ids"]), fields(form, "shown")
+            with eng.connect() as c:   # accounts already removed automatically aren't the approver's to answer
+                done = set(c.execute(select(store.changes.c.grant_id)
+                                     .where(store.changes.c.class_id == cid)).scalars())
+            in_class = [g for g in json.loads(row["grant_ids"]) if g not in done]
+            shown = fields(form, "shown")
             if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
                 raise HTTPException(400, "Show all accounts before approving only the checked ones.")
             keep = set(fields(form, "keep"))

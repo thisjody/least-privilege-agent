@@ -133,13 +133,26 @@ def connect(url: str | None = None) -> Engine:
         _private_sqlite_file(url)
     eng = create_engine(url, future=True)
     if url.startswith("sqlite"):
+        file_db = (make_url(url).database or ":memory:") != ":memory:"
+
         @event.listens_for(eng, "connect")
         def _pragmas(dbapi_conn, _rec):  # noqa: ANN001
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA synchronous=FULL")
             cur.execute("PRAGMA foreign_keys=ON")
+            cur.execute("PRAGMA busy_timeout=10000")
             cur.close()
+            # pysqlite delays BEGIN until the first write, so a read and the write that depends on it could land in
+            # different transactions. Take over BEGIN instead (SQLAlchemy's documented recipe).
+            if file_db:
+                dbapi_conn.isolation_level = None
+
+        if file_db:
+            @event.listens_for(eng, "begin")
+            def _begin(conn):  # noqa: ANN001
+                # store.tx takes the write lock up front, so what it reads can't change before it writes
+                conn.exec_driver_sql("BEGIN IMMEDIATE" if conn.info.get("immediate") else "BEGIN")
     meta.create_all(eng)
     _add_new_columns(eng)
     return eng
@@ -166,8 +179,15 @@ def _add_new_columns(eng: Engine) -> None:
 
 @contextmanager
 def tx(eng: Engine) -> Iterator[Connection]:
-    with eng.begin() as c:
-        yield c
+    """One transaction whose reads and writes are atomic together: on SQLite it holds the write lock from its start
+    (so a check made inside it still holds when it writes), and on Postgres it is one ordinary transaction."""
+    with eng.connect() as c:
+        c.info["immediate"] = True
+        try:
+            with c.begin():
+                yield c
+        finally:
+            c.info.pop("immediate", None)
 
 
 # ---- small typed helpers shared by the parts -------------------------------------------------------------------

@@ -313,3 +313,37 @@ def test_an_undo_part_way_releases_the_grants_it_never_changed(eng):
         c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="undone"))
     out = {d.cid: d for d in run(eng, chain)}
     assert "X|P|unused" not in out and out["X|P|unused#2"].grant_ids == ("gf",)
+
+
+def test_the_replay_counts_only_what_the_rule_would_propose(eng):
+    """Access held through a group is never proposed, so it isn't a past case either."""
+    build(eng)
+    with eng.connect() as c:
+        before = decide.replay(c, ClassKey("X", "P", "unused"), today=TODAY)
+    with store.tx(eng) as c:
+        store.put_users(c, [User(f"g{i}", "employee", "eng") for i in range(5)])
+        store.put_grants(c, [Grant(f"gg{i}", f"g{i}", "X", "P", "read", via="GROUP", group="grp", granted_on=OLD)
+                             for i in range(5)])
+    with eng.connect() as c:
+        assert decide.replay(c, ClassKey("X", "P", "unused"), today=TODAY) == before
+
+
+def test_lpa_auto_decides_again_before_removing(eng, tmp_path, monkeypatch):
+    """A grant used again since the last decide is never removed automatically."""
+    from click.testing import CliRunner
+    from lpa.cli import main
+    build(eng)
+    with store.tx(eng) as c:
+        store.put_template(c, Template("P", "pat", auto=True, threshold=0.5, ceiling="MED"))
+    chain = Chain(eng, Signer.load_or_create(tmp_path / "k.pem"))
+    run(eng, chain)
+    assert next(r for r in rows(eng) if r["id"] == "X|P|unused")["route"] == "auto"
+    with store.tx(eng) as c:
+        store.put_usage(c, [("a", "X", ago(1))])                # a uses X again after the decide
+    monkeypatch.setenv("LPA_DB", str(eng.url))
+    monkeypatch.setenv("LPA_KEY", str(tmp_path / "k.pem"))
+    r = CliRunner().invoke(main, ["auto", "--today", TODAY.isoformat()])
+    assert r.exit_code == 0, r.output
+    with eng.connect() as c:
+        present = dict(c.execute(select(store.grants.c.id, store.grants.c.present)).all())
+    assert present["ga"] and not present["gf"]

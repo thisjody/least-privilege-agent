@@ -312,3 +312,17 @@ def test_live_collect(tmp_path):
     print("live collect:", json.dumps({"first": first, "second": second}))
     assert second["rows_written"] == 0 or second["rows_seen"] > 0
     assert verify(ch.all(), load_public_key(ch.signer.public_pem())) == []
+
+
+def test_a_later_import_of_the_same_files_that_writes_new_rows_has_its_own_receipt(tmp_path):
+    """A day that was still partial at the first import is written the next day, with a receipt for that run."""
+    eng = store.connect(f"sqlite:///{tmp_path}/x.db")
+    chain = Chain(eng, Signer.generate())
+    a = tmp_path / "a.jsonl"
+    a.write_text(json.dumps(sso("00u1", TODAY)) + "\n")        # TODAY is not over yet at the first import
+    first = import_files(eng, chain, a, apps=[APP], today=TODAY)
+    assert first["rows_written"] == 0
+    second = import_files(eng, chain, a, apps=[APP], today=TODAY + timedelta(days=1))
+    assert second["rows_written"] == 1 and second["receipt"] != first["receipt"]
+    third = import_files(eng, chain, a, apps=[APP], today=TODAY + timedelta(days=2))
+    assert third["rows_written"] == 0 and third["receipt"] == second["receipt"]

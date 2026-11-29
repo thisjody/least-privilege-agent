@@ -45,7 +45,9 @@ def replay(c: Connection, key: ClassKey, *, today: date, window_days: int = 90, 
     end = min(today, hi + timedelta(days=1))   # past the last recorded day, silence is not evidence of non-use
     g, u = store.grants, store.users
     rows = c.execute(select(g.c.user, g.c.granted_on, u.c.kind, u.c.active).join(u, u.c.id == g.c.user)
-                     .where(g.c.app == key.app, g.c.permset == key.permset)).all()
+                     .where(g.c.app == key.app, g.c.permset == key.permset, g.c.via == "DIRECT")).all()
+    # the same population the rule proposes from: access held through a group is never proposed, so it isn't a
+    # past case either (grants removed since still count: they were there at the past cuts)
     members = [(user, rules._as_date(gon)) for user, gon, kind, active in rows
                if rules.in_population(key.reason, kind, bool(active))]
     days: dict[str, list[int]] = defaultdict(list)

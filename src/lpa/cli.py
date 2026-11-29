@@ -213,11 +213,14 @@ def decide(db, today, org):
 @today_opt
 @adapter_opt
 def auto(db, today, org):
-    """Apply every class its template trusts (up to each daily cap). With --org okta it first re-reads which apps have
-    provisioning on, so an app that turned it on since decide is never changed automatically."""
+    """Apply every class its template trusts (up to each daily cap). It first decides again on today's evidence, so a
+    grant that was used again, or whose risk went up, since the last decide is never removed automatically; with
+    --org okta it also re-reads which apps have provisioning on."""
     from lpa import apply
+    from lpa import decide as decide_mod
     eng, chain = _ctx(db)
     adapter = _fresh_adapter(eng, org)
+    decide_mod.decide(eng, chain, today=_today(today))
     click.echo(json.dumps(apply.run_auto(eng, chain, adapter, today=_today(today))))
 
 
@@ -244,7 +247,7 @@ def serve(db, today, org, host, port):
     if os.environ.get("LPA_DEV_USER", "").strip() and host not in ("127.0.0.1", "localhost"):
         raise click.ClickException("LPA_DEV_USER skips sign-in, so the dashboard serves only 127.0.0.1 or localhost.")
     eng, chain = _ctx(db)
-    uvicorn.run(create_app(eng, chain, _adapter(eng, org), today=_today(today)), host=host, port=port)
+    uvicorn.run(create_app(eng, chain, _fresh_adapter(eng, org), today=_today(today)), host=host, port=port)
 
 
 @main.command()

@@ -2,19 +2,21 @@
 
 What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
 on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
-fixes; the blind review and the fresh-clone docs check ran on it), and `b8761b5` (after fixing what those found).
+fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
+second blind review and docs check ran on it) and the commit after this file's (the second round's fixes).
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. At `b8761b5`: **384
-passed, 6 skipped**, four runs in a row. The skips are the live tests (`-m live`), which need a real Okta org; they
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. After the second
+round's fixes: **392 passed, 6 skipped**. The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
 
 The three guarantees in the README are property tests (`tests/test_invariants_apply.py`,
 `tests/test_invariants_gateway.py`, and the record checks they share). They draw random worlds, faults and
 interleavings and check the invariant after every step. The apply test checks, among the rest, that an undo never
-makes a removal, and that every change was allowed when it was made.
+makes a removal, and that every change was allowed when it was made. It runs in one thread; the case of an undo
+landing while a removal is on its way to the org has its own test (the removal is recorded and then put back).
 
 ## Fakes that are shown to fail
 
@@ -49,6 +51,10 @@ scripted in the repo; this list is their record.
   check after the first; the wall clock for the full check; a stray callback signing out; `/login` starting a sign-in
   over a live one; no clock-skew allowance; the database file left readable, a file someone else owns changed, a
   shared group's access stripped.
+- **Second round.** A held removal finished anyway; the authority compared without its basis; approve-except counting
+  accounts already removed; `lpa auto` without deciding again; an approved card ignoring provisioning turned on
+  later; a plain BEGIN in `store.tx` (another writer gets in between); the replay counting group-held access; new
+  import rows reusing the old receipt.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
 
@@ -119,7 +125,24 @@ back and that template switched to asking first.
   - claims in this file that a fresh clone couldn't back (the test command, sections that didn't exist).
 
   All fixed by `b8761b5`, each with a failing test first; the Okta path now has `lpa import-okta` and `lpa template`.
-- **Docs against a fresh clone** (`915fe6f`): every number matched; four places a new reader would get stuck (uv
+- **Second blind review, of `99b7eb4`** (a new reviewer): every demo number and the suite count matched again. It
+  found that the first round's undo fix opened new holes, and some older ones:
+  - an undo landing while a removal was on its way could leave that removal in place with no way to undo it;
+  - a removal held back could later finish under the wrong authority, and push a day past its cap;
+  - `lpa auto` acted on the class as decided, so a grant used again or made admin since could still go;
+  - approve-except was always refused on a card that had gone automatic part-way first;
+  - on SQLite the authority check ran outside the transaction that wrote the intent;
+  - re-importing the same log files after a partial day wrote new rows under the old receipt;
+  - an approved card was never re-checked for provisioning turned on later;
+  - the replay counted group-held access the rule never proposes.
+
+  All fixed in the following commit, each with a failing test first and a fault shown to turn it red: a held
+  removal keeps its change row (so a late one is recorded and undone), finishes only under the same authority;
+  `lpa auto` decides again first; `store.tx` takes SQLite's write lock at its start; and the rest as listed. A
+  scan of the changes since `915fe6f` found nothing. One finding is narrowed rather than fixed: the Okta person check's
+  2 s budget doesn't cover getting a fresh OAuth token (about once an hour); a slow refresh is still a no, because
+  the hook times out, but the call's receipt is written when the check returns.
+- **Docs against a fresh clone** (`915fe6f`, then `99b7eb4`; the second found three small mismatches, fixed): every number matched; four places a new reader would get stuck (uv
   on the PATH, the undo step's user, the offline check reading an empty record, settings never named) are fixed.
 - **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
 

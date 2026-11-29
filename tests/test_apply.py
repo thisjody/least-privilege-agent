@@ -318,7 +318,7 @@ class Refuses(FakeOrg):
 
 
 def test_undo_never_makes_a_removal_that_had_not_happened(w):
-    """A removal left in flight (the org refused it) is cancelled by undo, not made and then put back: on an app with
+    """A removal left in flight (the org refused it) is held by undo, not made and then put back: on an app with
     provisioning, making it could delete the account undo exists to protect."""
     from lpa.receipts import verify
     org = Refuses(w.eng)
@@ -328,15 +328,16 @@ def test_undo_never_makes_a_removal_that_had_not_happened(w):
     assert changes(w)["c1"]["done"] is None and present(w.eng)["c1"]
     org.refuse = set()                                    # the org would accept it now
     res = apply.undo(w.eng, w.chain, org, class_id=C2, by="bob")
-    assert res["ok"] and res.get("cancelled") == 1 and res["restored"] == 2
+    assert res["ok"] and res.get("held") == 1 and res["restored"] == 2
     assert org.effective[("remove", "c1")] == 0 and present(w.eng)["c1"]
-    assert "c1" not in changes(w)
+    assert changes(w)["c1"]["done"] is None                 # the row stays: a late removal would still be undone
     assert any(r["body"]["data"].get("intent") for r in by_kind(w.chain, "denied"))
-    assert apply.reconcile(w.eng, w.chain, org) == {} or org.effective[("remove", "c1")] == 0
+    apply.reconcile(w.eng, w.chain, org)
+    assert org.effective[("remove", "c1")] == 0 and present(w.eng)["c1"]
     assert verify(w.chain.all(), w.chain.signer.public_key) == []
 
 
-def test_reconcile_cancels_an_automatic_removal_whose_template_was_switched_off(w):
+def test_reconcile_holds_an_automatic_removal_whose_template_was_switched_off(w):
     org = Refuses(w.eng)
     org.refuse = {"a2"}
     apply.run_auto(w.eng, w.chain, org, today=D0)
@@ -344,8 +345,46 @@ def test_reconcile_cancels_an_automatic_removal_whose_template_was_switched_off(
     with store.tx(w.eng) as c:
         store.put_template(c, Template(**{**TEMPLATES["P1"].__dict__, "auto": False}))
     org.refuse = set()
-    assert apply.reconcile(w.eng, w.chain, org).get("apply_cancelled") == 1
+    assert apply.reconcile(w.eng, w.chain, org).get("apply_held") == 1
     assert org.effective[("remove", "a2")] == 0 and present(w.eng)["a2"]
+    with store.tx(w.eng) as c:                              # switched back on: the same authority, so it finishes
+        store.put_template(c, TEMPLATES["P1"])
+    assert apply.reconcile(w.eng, w.chain, org).get("apply_applied") == 1 and not present(w.eng)["a2"]
+    assert len([r for r in by_kind(w.chain, "apply_intent") if r["body"]["subject"] == "a2"]) == 1
+
+
+def test_a_removal_that_lands_after_an_undo_is_still_put_back(w):
+    """The undo runs while a removal is on its way to the org (it lands after the undo looked). The removal is
+    recorded against the change row, which the undo left in place, and reconcile puts it back."""
+    class Racy(FakeOrg):
+        fired = False
+
+        def remove(self, grant):
+            if grant.id == "a2" and not self.fired:
+                self.fired = True
+                apply.undo(w.eng, w.chain, self, class_id=A1, by="ann")
+            return super().remove(grant)
+    org = Racy(w.eng)
+    apply.run_auto(w.eng, w.chain, org, today=D0)
+    assert changes(w)["a2"]["done"]                         # it landed, and it is on the record
+    apply.reconcile(w.eng, w.chain, org)
+    assert present(w.eng)["a2"] and changes(w)["a2"]["undo_done"]
+
+
+def test_a_held_template_removal_is_not_finished_by_a_later_approval(w):
+    """A class whose automatic removal is held, then re-routed to a card and approved, doesn't finish the old intent
+    under the approval: the record would name the wrong authority."""
+    org = Refuses(w.eng)
+    org.refuse = {"a2"}
+    apply.run_auto(w.eng, w.chain, org, today=D0)
+    org.refuse = set()
+    with store.tx(w.eng) as c:
+        c.execute(store.classes.update().where(store.classes.c.id == A1).values(route="card"))
+        store.put_template(c, Template(**{**TEMPLATES["P1"].__dict__, "auto": False}))
+    h = class_row(w.eng, A1)["evidence_hash"]
+    apply.approve(w.eng, w.chain, org, class_id=A1, approver="ann", evidence_hash=h, answer="approved")
+    apply.reconcile(w.eng, w.chain, org)
+    assert present(w.eng)["a2"] and org.effective[("remove", "a2")] == 0
 
 
 def test_reconcile_still_finishes_a_removal_that_is_still_allowed(w):
@@ -378,3 +417,23 @@ def test_an_app_that_turns_provisioning_on_is_never_changed_automatically(w):
     assert held and "provisioning" in held[0]["body"]["data"]["reason"] and out.get("held")
     with w.eng.connect() as c:
         assert apply._authority(c, A1) is None            # so reconcile and every other path refuse it too
+
+
+def test_an_approved_card_is_held_if_provisioning_turned_on_after_it_was_shown(w):
+    h = class_row(w.eng, C2)["evidence_hash"]
+    with store.tx(w.eng) as c:
+        store.put_app(c, "app1", provisioning=True)          # after the card was decided without the warning
+    apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="bob", evidence_hash=h, answer="approved")
+    assert all(present(w.eng)[g] for g in ("c1", "c2", "c3"))
+
+
+def test_store_tx_holds_the_write_lock_from_its_first_read(w):
+    """A check made inside store.tx still holds when it writes: nobody else can write in between."""
+    import sqlite3
+    path = w.eng.url.database
+    with store.tx(w.eng) as c:
+        c.execute(select(store.classes.c.id)).all()          # only a read so far
+        other = sqlite3.connect(path, timeout=0.2)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            other.execute("UPDATE classes SET state = 'rejected'")
+        other.close()

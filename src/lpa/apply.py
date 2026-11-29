@@ -87,6 +87,8 @@ def _authority(c: Connection, cid: str) -> dict | None:
             return {"basis": "template", "evidence_hash": row["evidence_hash"], "except": [], "row": row}
         return None
     if row["route"] == "card" and row["state"] in ("approved", "approved_except"):
+        if _app(cid) in store.provisioning_apps(c) and not row.get("provisioning"):
+            return None   # provisioning turned on after the card was shown without its warning: decide again first
         a = _by_idem(c, f"approve:{cid}:{row['evidence_hash']}")
         if a and a["body"]["data"].get("answer") == row["state"]:
             return {"basis": "approval", "evidence_hash": row["evidence_hash"], "approve": a["id"],
@@ -158,16 +160,19 @@ def _settle_apply(eng: Engine, chain: Chain, adapter: Adapter, ch: dict) -> str:
     except Exception:   # any adapter failure: the outcome is unknown, ask again later
         return "in_flight"
     if still_there:
-        # nothing was removed yet: finish only if what allowed it still does (an undo, a template switched off or
-        # provisioning turned on since withdraws it); otherwise close the intent with nothing removed
+        # nothing was removed yet: finish only if the same authority still allows it (an undo, a template switched
+        # off, provisioning turned on, or a re-route to a card withdraws it). Otherwise hold it: the change row
+        # stays, so a removal that was already on its way and lands later is recorded and then undone, never lost
+        d = intent["body"]["data"]
         with store.tx(eng) as c:
             auth = _authority(c, ch["class_id"])
-            if auth is None or ch["grant_id"] in auth["except"]:
-                chain.append("denied", actor=SYSTEM, subject=ch["grant_id"], idem=f"cancel:{intent['id']}", conn=c,
+            same = (auth is not None and ch["grant_id"] not in auth["except"] and auth["basis"] == d.get("basis")
+                    and auth.get("approve") == d.get("approve"))
+            if not same:
+                chain.append("denied", actor=SYSTEM, subject=ch["grant_id"], idem=f"held:{intent['id']}", conn=c,
                              data={"action": "apply", "intent": intent["id"], "class_id": ch["class_id"],
-                                   "reason": "what allowed this removal no longer does, so it was not made"})
-                c.execute(store.changes.delete().where(CH.grant_id == ch["grant_id"], CH.done.is_(None)))
-                return "cancelled"
+                                   "reason": "what allowed this removal no longer does, so it is not being made"})
+                return "held"
         return _finish_apply(eng, chain, adapter, ch["grant_id"], intent, SYSTEM)
     # the change happened and its record didn't: remove is idempotent, so this only writes the record
     with store.tx(eng) as c:
@@ -184,12 +189,12 @@ def _settle_apply(eng: Engine, chain: Chain, adapter: Adapter, ch: dict) -> str:
 # ---- one grant: undo -----------------------------------------------------------------------------------------
 
 def _undo_one(eng: Engine, chain: Chain, adapter: Adapter, ch: dict, actor: dict) -> str:
-    """'restored' | 'cancelled' | 'in_flight' | 'skipped'."""
+    """'restored' | 'held' | 'in_flight' | 'skipped'."""
     if ch["undo_done"]:
         return "skipped"
     if ch["done"] is None:
         res = _settle_apply(eng, chain, adapter, ch)   # the class is undone by now, so a removal not yet made is
-        if res != "applied":                           # cancelled, never made just to be put back
+        if res != "applied":                           # held, never made just to be put back
             return res
         with eng.connect() as c:
             ch = dict(c.execute(select(store.changes).where(CH.grant_id == ch["grant_id"])).mappings().one())

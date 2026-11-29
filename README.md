@@ -71,7 +71,7 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 | `importers/cloudtrail.py` | Loads a real org's activity from CloudTrail logs, as a second source beside the synthetic one. |
 
 Storage is SQLite by default (created readable by its owner only); set `LPA_DB` to a Postgres URL for Postgres
-(`uv sync --extra postgres`).
+(`uv sync --extra web --extra postgres`: `uv sync` installs exactly the extras you name).
 
 ## Against a real Okta org and Arcade
 
@@ -82,7 +82,7 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
      profile's `role` names it), so its cards have an approver. It asks first until you add `--auto` with a `--threshold`;
      the dashboard edits it after that.
   4. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
-     `lpa policy-init --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
+     `lpa policy-init policy.tuples --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
   5. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
 - **What `import-okta` loads.** People and apps are keyed by Okta id, so sign-ins join to them. Run it again before
   each propose. A run that finds nothing new writes nothing. An assignment Okta no longer has is marked removed, never
@@ -113,7 +113,7 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
 - **The person's side:** set `LPA_ORG=okta` (with the same Okta settings) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
 - **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080 with a preshared key (kept in a file only its owner can read), loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`, including `OPENFGA_API_TOKEN_FILE`.
-- **Arcade:** run `lpa worker` (the tool server, with `ARCADE_WORKER_SECRET`; it answers only Arcade's signed `/worker/*` requests) and `lpa hooks` (with `LPA_HOOK_TOKEN`), each behind HTTPS. In the Arcade dashboard, add the worker as a server, and under Contextual Access create a webhook extension pointing at the hooks, with Bearer auth and every hook set to **Fail closed**. `scripts/live_arcade_check.sh` checks the whole path.
+- **Arcade:** run `lpa worker` (the tool server, with `ARCADE_WORKER_SECRET`; it answers only Arcade's signed `/worker/*` requests) and `lpa hooks` (with `LPA_HOOK_TOKEN`), each behind HTTPS. In the Arcade dashboard, add the worker as a server, and under Contextual Access create a webhook extension pointing at the hooks, with Bearer auth and every hook set to **Fail closed**. `scripts/live_arcade_check.sh`, run on the machine serving both, checks the whole path (its header lists what it needs).
 - **The agent:** `uv sync --extra agent`, then `lpa propose --agent`, with `ARCADE_API_KEY` and a Claude credential set (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, read by the Claude Agent SDK; the model is `LPA_MODEL`, default `claude-sonnet-5-5`). Every tool call the model makes goes through Arcade, so Arcade's hooks check it before our tool server runs it. `--direct` runs the tools in-process instead, still checked by the same policy, without Arcade.
 
 ## What's guaranteed, and how it's checked

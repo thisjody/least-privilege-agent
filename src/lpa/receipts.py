@@ -118,7 +118,7 @@ class Chain:
             return self._append(conn, kind, actor, subject, data, idem)
         for _ in range(20):
             try:
-                with self.eng.begin() as c:
+                with store.tx(self.eng) as c:   # the last seq is read under the write lock
                     return self._append(c, kind, actor, subject, data, idem)
             except IntegrityError:
                 continue   # lost the seq race to another writer, or the idem key just landed; retry reads it
@@ -197,7 +197,7 @@ def verify(receipts: list[dict[str, Any]], pk: Ed25519PublicKey, *, start: int =
             problems.append(f"#{i}: signed by key {r.get('kid')}, not {kid}")
         try:
             pk.verify(base64.b64decode(r.get("sig", "")), bytes.fromhex(want))
-        except (InvalidSignature, ValueError):
+        except (InvalidSignature, ValueError, TypeError):
             problems.append(f"#{i}: bad signature")
         if body.get("seq") != i:
             problems.append(f"#{i}: seq is {body.get('seq')}, expected {i}")

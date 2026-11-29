@@ -204,10 +204,18 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
                  "latest_day": max(days).isoformat() if days else None,
                  "longest_gap_days": longest_gap(c),
                  "skipped": sum(skipped.values()), "skipped_by_reason": dict(sorted(skipped.items()))}
-        idem = "okta-import:" + hashlib.sha256(canonical({"files": sorted(s["sha256"] for s in shas),
+        # the same files with nothing new written: the same receipt. New rows (say, a day that was still partial the
+        # first time) get their own receipt, for that day's run.
+        base = "okta-import:" + hashlib.sha256(canonical({"files": sorted(s["sha256"] for s in shas),
                                                           "apps": sorted(watched)})).hexdigest()
-        rec = chain.append("import", actor=SYSTEM, subject=IMPORT_SUBJECT, idem=idem, conn=c,
-                           data={**stats, "apps": sorted(watched), "file_sha256": shas})
+        R = store.receipts.c
+        prior = c.execute(select(R.doc).where(R.idem.like(base + "%")).order_by(R.seq.desc()).limit(1)).scalar()
+        if not written and prior is not None:
+            rec = json.loads(prior)
+        else:
+            rec = chain.append("import", actor=SYSTEM, subject=IMPORT_SUBJECT, conn=c,
+                               idem=base + (f":{today.isoformat()}:{written}" if prior is not None else ""),
+                               data={**stats, "apps": sorted(watched), "file_sha256": shas})
     return {**stats, "receipt": rec["id"]}
 
 

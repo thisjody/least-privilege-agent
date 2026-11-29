@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Live check of the Arcade seam, on lid: Arcade tools.execute -> our hooks (/pre, /post) -> our tool server.
-#   bash scripts/live_arcade_check.sh [N]        (N allowed calls for the timing, default 50)
-# Needs: ~/lpa_secrets.sh (ARCADE_API_KEY, LPA_HOOK_TOKEN, ARCADE_WORKER_SECRET), `lpa worker` on 8002 and
-# `lpa hooks` on 8100 behind the tunnels Arcade points at (~/arcade-live). It stops and restarts the hooks process
-# once (check 4); it never touches cloudflared. LPA_PROJECT is the checkout the hooks are restarted from; LPA_LIVE is
-# the live directory (default ~/arcade-live). With OPENFGA_URL and OPENFGA_STORE_ID set, the hooks ask that OpenFGA
+# Live check of the Arcade seam: Arcade tools.execute -> our hooks (/access, /pre, /post) -> our tool server.
+#   scripts/live_arcade_check.sh [N]        (N allowed calls for the timing, default 50)
+# Run it on the machine serving `lpa worker` (port 8002) and `lpa hooks` (port 8100) behind the HTTPS addresses
+# your Arcade project points at, with ARCADE_API_KEY set (LPA_SECRETS may name a file to source for it). It stops and
+# restarts the hooks process once (check 4) and touches nothing else. LPA_LIVE is the directory holding the live
+# lpa.db, key and policy (default ./arcade-live); LPA_PROJECT is this checkout (the default); LPA_TUN_LOG, if set, is
+# a cloudflared log to read the hooks address from for the tunnel timing. With OPENFGA_URL and OPENFGA_STORE_ID set, the hooks ask that OpenFGA
 # store; otherwise they read the policy.tuples file. LPA_ORG (for example "fake") passes through to the hooks.
 set -uo pipefail
 N=${1:-50}
-. ~/lpa_secrets.sh
-W=${LPA_LIVE:-$HOME/arcade-live}; R=${LPA_PROJECT:-$HOME/scratch/lpa-test/live}; uv=~/.local/bin/uv
+[ -n "${LPA_SECRETS:-}" ] && . "$LPA_SECRETS"
+: "${ARCADE_API_KEY:?set ARCADE_API_KEY (or LPA_SECRETS to a file that exports it)}"
+W=$(realpath "${LPA_LIVE:-arcade-live}"); R=${LPA_PROJECT:-$(cd "$(dirname "$0")/.." && pwd)}; uv=$(command -v uv)
 export LPA_DB="sqlite:///$W/lpa.db" LPA_KEY="$W/lpa_key.pem"
 if [ -n "${OPENFGA_URL:-}" ] && [ -n "${OPENFGA_STORE_ID:-}" ]; then unset LPA_TUPLES; else export LPA_TUPLES="$W/policy.tuples"; fi
-TUN=${LPA_TUN_LOG:-$HOME/arcade-live/tun_hooks.log}   # cloudflared's log, which has the hooks tunnel URL
+TUN=${LPA_TUN_LOG:-/dev/null}   # a cloudflared log with the hooks tunnel URL, for the tunnel timing (optional)
 out=$(mktemp -d); fails=0
 ( umask 077; printf 'Authorization: Bearer %s\n' "$ARCADE_API_KEY" > "$out/auth" )   # the key stays out of argv
 

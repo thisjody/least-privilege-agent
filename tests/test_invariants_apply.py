@@ -153,7 +153,7 @@ class ApplyMachine(RuleBasedStateMachine):
             if b["kind"] in ("apply_intent", "apply_done", "undo_intent", "undo_done"):
                 per.setdefault(b["subject"], Counter())[b["kind"]] += 1
             elif b["kind"] == "denied" and b["data"].get("intent"):   # an intent closed with nothing removed
-                per.setdefault(b["subject"], Counter())["cancelled"] += 1
+                per.setdefault(b["subject"], Counter())["held"] += 1
         return rs, per
 
     @invariant()
@@ -169,11 +169,11 @@ class ApplyMachine(RuleBasedStateMachine):
             n = per.get(g, Counter())
             ai, ad, ui, ud = n["apply_intent"], n["apply_done"], n["undo_intent"], n["undo_done"]
             assert ai <= 1 and ad <= ai and ui <= ad and ud <= ui, (g, n)
-            apply_open, undo_open = ai == 1 and ad == 0 and not n["cancelled"], ui == 1 and ud == 0
+            apply_open, undo_open = ai == 1 and ad == 0, ui == 1 and ud == 0
             if not here:
                 assert (ad == 1 and ud == 0) or apply_open or undo_open, (g, n)
             else:
-                assert ai == 0 or apply_open or ud == 1 or undo_open or n["cancelled"], (g, n)
+                assert ai == 0 or apply_open or ud == 1 or undo_open, (g, n)
             # never double-applied, and the record never claims a change that didn't happen
             assert eff[("remove", g)] <= 1 and eff[("restore", g)] <= 1, (g, eff)
             assert eff[("remove", g)] <= ai and eff[("restore", g)] <= ui
@@ -205,7 +205,7 @@ class ApplyMachine(RuleBasedStateMachine):
     @invariant()
     def undo_never_removes(self):
         """Once a class is undone, the org never removes another of its grants: a removal still in flight is
-        cancelled, never made just to be put back."""
+        held, never made just to be put back."""
         for cid, n in self.removes_at_undo.items():
             assert self.removes(cid) == n, (cid, n, self.removes(cid))
 
@@ -223,8 +223,9 @@ class ApplyMachine(RuleBasedStateMachine):
         rs, per = self.record()
         world = present(self.eng)
         for g, n in per.items():
-            assert n["apply_intent"] == n["apply_done"] + n["cancelled"] and n["undo_intent"] == n["undo_done"], (g, n)
-            assert n["cancelled"] <= 1 and not (n["cancelled"] and n["apply_done"]), (g, n)
+            held_open = n["held"] and n["apply_done"] == 0 and world[g]   # held: never made, and still there
+            assert n["apply_intent"] == n["apply_done"] or held_open, (g, n)
+            assert n["undo_intent"] == n["undo_done"], (g, n)
         assert sum(v for (op, _), v in self.org.effective.items() if op == "remove") == \
             sum(n["apply_done"] for n in per.values())
         assert sum(v for (op, _), v in self.org.effective.items() if op == "restore") == \

@@ -93,7 +93,7 @@ src/lpa/
 
 ### Part G: policy, gateway and agent
 - `policy/model.fga` is one OpenFGA model (DSL) for the agent's side only: `user:<id> can_call tool:<name>` (the person lets the agent call it: the leash, which only this system records), `agent:<id> can_call tool:<name>` and `agent:<id> reader app:<name>` (the agent's own permission set). A person's own app access is never a tuple.
-- `policy.authz.PersonSource` (Protocol): `may_use(user, app) -> bool`, raising on any error. `OktaPeople` asks Okta live (one GET of the app user; a login is looked up to its id first; no retries, a 2 s budget; Okta app ids only); `StorePeople(eng)` asks the fake org (a present grant on the app). `LPA_ORG=okta|fake` picks one.
+- `policy.authz.PersonSource` (Protocol): `may_use(user, app) -> bool`, raising on any error. `OktaPeople` asks Okta live (one GET of the app user; a login is looked up to its id first; no retries, a 2 s budget for those requests; Okta app ids only. Getting a fresh OAuth token, about once an hour, is outside that budget; a slow refresh is still a no, because the hook times out); `StorePeople(eng)` asks the fake org (a present grant on the app). `LPA_ORG=okta|fake` picks one.
 - Check order: person can_call tool, agent can_call tool, agent reader app (OpenFGA), then the person's app access (the org). The org is asked last, and only for a call that names an app.
 - `policy.authz.Authorizer` (Protocol): `check(user, agent, tool, resource) -> Decision(allowed: bool, reason: str)`.
   - `OpenFGAAuthorizer(url, store_id, model_id, people=...)` makes HTTP Checks sharing one 2 s budget. Any error or timeout, on either side, returns deny.

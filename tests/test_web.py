@@ -461,3 +461,23 @@ def test_a_card_lists_only_accounts_still_open(world, as_user, fake_apply):
     assert "2 accounts in this group were already removed automatically" in page
     assert "jira-00" not in page and "jira-02" in page
     assert "from 10 accounts" in page
+
+
+def test_approve_except_works_on_a_card_that_went_automatic_part_way(world, as_user, monkeypatch):
+    """The accounts already removed aren't on the card, so they can't be required to be shown."""
+    eng, chain = world
+    import lpa.apply as real_apply
+    calls = []
+    monkeypatch.setattr(real_apply, "approve", lambda *a, **k: calls.append(k) or {"ok": True})
+    with store.tx(eng) as c:
+        c.execute(insert(store.changes), [dict(grant_id=f"jira-{i:02d}", class_id="jira|write|inactive_user",
+                                               intent=f"i{i}", done=f"d{i}", prior="{}") for i in range(2)])
+    cl = as_user("alice")
+    page = cl.get("/cards?all=jira|write|inactive_user").text
+    open_ids = [f"jira-{i:02d}" for i in range(2, PER_CLASS)]
+    form = {"csrf": csrf_of(page), "class_id": "jira|write|inactive_user", "answer": "approved_except",
+            "evidence_hash": "hash-jira-v1", "shown": open_ids, "keep": open_ids[1:]}
+    r = cl.post("/cards/answer", data=form, follow_redirects=False)
+    assert r.status_code == 303, r.text
+    assert calls and calls[0]["except_ids"] == (open_ids[0],)
+    assert "Approve all 10" in page
