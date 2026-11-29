@@ -66,6 +66,7 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 | `apply.py` | Applies and undoes one grant at a time by record id. The record is written before the change and after it, so a crash at any point is finished by `lpa reconcile`, never applied twice. |
 | `web/` | The dashboard, server-rendered. Sign-in is Okta (OIDC). |
 | `adapters/` | Okta (Management API) and a local fake org with fault injection. |
+| `importers/okta_org.py` | Loads a real Okta org: each app's assignments, direct and through a group, and the people who hold them. |
 | `importers/okta_syslog.py` | Loads Okta sign-in history: a year from your System Log archive, then a daily read of the live log. |
 | `importers/cloudtrail.py` | Loads a real org's activity from CloudTrail logs, as a second source beside the synthetic one. |
 
@@ -74,7 +75,27 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
 
 ## Against a real Okta org and Arcade
 
-- **Okta:** set `OKTA_ORG_URL` and `OKTA_APPS` (a comma list of app ids), then pass `--org okta` to `auto`, `reconcile` and `serve`.
+- **Okta:** set `OKTA_ORG_URL` and `OKTA_APPS` (a comma list of app ids) and a credential (below), then, in this order:
+  1. `lpa import-okta` loads who is assigned to each app, directly or through a group, and who those people are.
+  2. `lpa import-okta-log <archive>` once, then `lpa collect-okta-log` daily, load the sign-in history (below).
+  3. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
+     `lpa policy-init --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
+  4. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
+- **What `import-okta` loads.** People and apps are keyed by Okta id, so sign-ins join to them. Run it again before
+  each propose. A run that finds nothing new writes nothing. An assignment Okta no longer has is marked removed, never
+  deleted. Any Okta error stops it before it writes anything. From each person it reads:
+  - **kind** from the profile's `userType`: `Employee`, `Contractor`, `Service` or `Break glass`. Anything else, or
+    nothing, counts as an employee. A service or break-glass account whose `userType` doesn't say so is not
+    recognised, so its risk isn't raised and it is reviewed like any employee's.
+  - **account off** when Okta's status is `SUSPENDED` or `DEPROVISIONED`. Every other status, `STAGED` included, is on.
+  - `department`, and `managerId` (else `manager`, which is often a name) as the manager. Nothing reads the manager yet.
+  - **No contract end date.** Okta has none, so a contractor counts as ended only once their account is off. A
+    contractor whose end date passed but whose account is still on is proposed only if unused.
+  - **When each assignment was made**: an assignment younger than 90 days is never called unused.
+  - **Through a group:** loaded and proposed like the rest, marked "by group", with no group named (Okta's
+    assignment doesn't say which). They are never removed here: applying one records a refusal
+    ("not found as a direct grant; nothing to remove"). Take the person out of the group in Okta instead.
+- **Okta credentials and apps.**
   - **Sign in as an OAuth service app** (preferred): an API service app with client credentials and `private_key_jwt`, granted only `okta.apps.manage`, `okta.logs.read` and `okta.users.read`, with the `APP_ADMIN` role scoped to the apps it may change. Set `OKTA_SERVICE_CLIENT_ID` and `OKTA_PRIVATE_KEY` (PEM text, or a path to it). `scripts/okta_fixtures.py --service-app` sets one up in a test org.
   - Or set `OKTA_API_TOKEN`. An API token carries every right of the admin who made it, so use it only to bootstrap.
   - **Apps with provisioning on never go automatically.** When Okta pushes changes into an app, removing the assignment can delete the account and its data there, and undo can't restore them. The adapter reads each app's provisioning features, and treats an app it can't read as on. Those classes are always a card, with that warning.
