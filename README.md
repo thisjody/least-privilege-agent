@@ -78,13 +78,14 @@ Storage is SQLite by default; set `LPA_DB` to a Postgres URL for Postgres.
     nothing, counts as an employee. A service or break-glass account whose `userType` doesn't say so is not
     recognised, so its risk isn't raised and it is reviewed like any employee's.
   - **account off** when Okta's status is `SUSPENDED` or `DEPROVISIONED`. Every other status, `STAGED` included, is on.
-  - `department`, and `managerId` as the manager.
+  - `department`, and `managerId` (else `manager`, which is often a name) as the manager. Nothing reads the manager yet.
   - **No contract end date.** Okta has none, so a contractor counts as ended only once their account is off. A
     contractor whose end date passed but whose account is still on is proposed only if unused.
   - **When each assignment was made**: an assignment younger than 90 days is never called unused.
   - **Through a group:** loaded and proposed like the rest, marked "by group", with no group named (Okta's
-    assignment doesn't say which). They are never removed here: applying one records "not a direct grant; nothing
-    to remove". Take the person out of the group in Okta instead.
+    assignment doesn't say which). They are never removed here: applying one records a refusal
+    ("not found as a direct grant; nothing to remove"). Take the person out of the group in Okta instead.
+- **Okta credentials and apps.**
   - **Sign in as an OAuth service app** (preferred): an API service app with client credentials and `private_key_jwt`, granted only `okta.apps.manage`, `okta.logs.read` and `okta.users.read`, with the `APP_ADMIN` role scoped to the apps it may change. Set `OKTA_SERVICE_CLIENT_ID` and `OKTA_PRIVATE_KEY` (PEM text, or a path to it). `scripts/okta_fixtures.py --service-app` sets one up in a test org.
   - Or set `OKTA_API_TOKEN`. An API token carries every right of the admin who made it, so use it only to bootstrap.
   - **Apps with provisioning on never go automatically.** When Okta pushes changes into an app, removing the assignment can delete the account and its data there, and undo can't restore them. The adapter reads each app's provisioning features, and treats an app it can't read as on. Those classes are always a card, with that warning.

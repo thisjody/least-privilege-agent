@@ -1,4 +1,4 @@
-"""Adapter over the public Okta Management API: direct app assignments, plus sign-ins from the System Log.
+"""Adapter over the public Okta Management API: app assignments and people, plus sign-ins from the System Log.
 
 - Auth: an OAuth 2.0 service app (client credentials, ``private_key_jwt``) with only ``SCOPES``, or an SSWS API
   token as a fallback (an SSWS token carries every right of the admin who made it). The client assertion is a
@@ -6,7 +6,7 @@
   minute before it expires; a 401 gets one fresh token and one retry. The token request and every API call go only
   to the org's origin and never follow a redirect.
 
-- A grant is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
+- A grant this adapter changes is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
   the app user profile's ``role``; its privilege is the profile's ``privilege`` and, when that is missing or
   unknown, ``admin`` (an unknown privilege is treated as the riskiest, so it never goes automatically).
 - ``assignments`` also reads app users held only through a group (via GROUP), and ``people`` reads each person, so
@@ -353,7 +353,8 @@ class OktaAdapter:
         with via DIRECT; one held only through a group (``scope == "GROUP"``) is ``okta:<app>:<user>:group`` with
         via GROUP and no group named (Okta's app user does not say which group, and reading groups needs another
         scope). A user both assigned and in a group is USER in Okta. ``granted_on`` is the day the app user was
-        created. Any API error raises; an entry without an Okta user id is skipped."""
+        created. Any API error raises; an entry that is not an app user object, has another scope, or has no Okta
+        user id is skipped."""
         out: list[Grant] = []
         for app in self._apps:
             for au in self._get_all(f"/api/v1/apps/{app}/users"):

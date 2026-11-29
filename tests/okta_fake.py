@@ -1,5 +1,5 @@
-"""Faithful fake of the parts of the Okta Management API the okta adapter uses (ported from ok2, cut to direct app
-assignments and the System Log). Mount it on a ``requests.Session`` for the fake org's base URL.
+"""Faithful fake of the parts of the Okta Management API the okta adapter uses (ported from ok2, cut to app
+assignments, users and the System Log). Mount it on a ``requests.Session`` for the fake org's base URL.
 
 Modelled, because the real service does it and a client must survive it:
 - Auth: ``Authorization: SSWS <token>`` (every scope), or ``Bearer <access token>`` from the org authorization

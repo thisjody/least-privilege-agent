@@ -76,7 +76,7 @@ src/lpa/
   - `restore(grant: Grant, prior: dict) -> None` is idempotent.
   - `exists(grant: Grant) -> bool`.
 - `adapters.fake.FakeOrg(eng)` works on the `grants.present` column. It has fault hooks: `crash_before`, `crash_after` and `lose_response`. These are callables or counters that raise `Crash` at the named point. They model a lost response the way Okta does it (the change committed, the client never heard).
-- `adapters.okta.OktaAdapter` is ported from `ok2:src/lpa/adapters/okta.py`, cut to remove and restore one assignment plus read grants and System Log. Live tests are marked `live` and need `OKTA_ORG_URL` and `OKTA_API_TOKEN`.
+- `adapters.okta.OktaAdapter` is ported from `ok2:src/lpa/adapters/okta.py`, cut to remove and restore one assignment plus read assignments (direct and by group), people and System Log. Group grants are never changed: `snapshot` reports one as absent without a request; remove and restore refuse it. Live tests are marked `live` and need `OKTA_ORG_URL` and `OKTA_API_TOKEN`.
 - `apply.run_auto(eng, chain, adapter, *, today) -> dict`. For every class with `route='auto'` and `state='pending'`, it applies up to that permission set's `daily_cap` (counted from today's `apply_done` receipts). Anything over the cap gets a `denied` receipt and waits.
 - `apply.approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()) -> dict`.
   - `answer` is in `{approved, approved_except, rejected}`.
