@@ -3,12 +3,16 @@
 #   bash scripts/live_arcade_check.sh [N]        (N allowed calls for the timing, default 50)
 # Needs: ~/lpa_secrets.sh (ARCADE_API_KEY, LPA_HOOK_TOKEN, ARCADE_WORKER_SECRET), `lpa worker` on 8002 and
 # `lpa hooks` on 8100 behind the tunnels Arcade points at (~/arcade-live). It stops and restarts the hooks process
-# once (check 4); it never touches cloudflared. LPA_PROJECT is the checkout the hooks are restarted from.
+# once (check 4); it never touches cloudflared. LPA_PROJECT is the checkout the hooks are restarted from; LPA_LIVE is
+# the live directory (default ~/arcade-live). With OPENFGA_URL and OPENFGA_STORE_ID set, the hooks ask that OpenFGA
+# store; otherwise they read the policy.tuples file. LPA_ORG (for example "fake") passes through to the hooks.
 set -uo pipefail
 N=${1:-50}
 . ~/lpa_secrets.sh
-W=~/arcade-live; R=${LPA_PROJECT:-$HOME/scratch/lpa-test/live}; uv=~/.local/bin/uv
-export LPA_DB="sqlite:///$W/lpa.db" LPA_KEY="$W/lpa_key.pem" LPA_TUPLES="$W/policy.tuples"
+W=${LPA_LIVE:-$HOME/arcade-live}; R=${LPA_PROJECT:-$HOME/scratch/lpa-test/live}; uv=~/.local/bin/uv
+export LPA_DB="sqlite:///$W/lpa.db" LPA_KEY="$W/lpa_key.pem"
+if [ -n "${OPENFGA_URL:-}" ] && [ -n "${OPENFGA_STORE_ID:-}" ]; then unset LPA_TUPLES; else export LPA_TUPLES="$W/policy.tuples"; fi
+TUN=${LPA_TUN_LOG:-$HOME/arcade-live/tun_hooks.log}   # cloudflared's log, which has the hooks tunnel URL
 out=$(mktemp -d); fails=0
 ( umask 077; printf 'Authorization: Bearer %s\n' "$ARCADE_API_KEY" > "$out/auth" )   # the key stays out of argv
 
@@ -39,6 +43,7 @@ print(("allowed" if allowed else "refused") + " | " + str(d["code"]) + " | " + s
   if [ "${ok%% *}" = "$2" ]; then echo "PASS $1 | $ok"; else echo "FAIL $1 | expected $2 | $ok"; fails=$((fails+1)); fi
 }
 
+nrec() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("select count(*) from receipts").fetchone()[0])' "$W/lpa.db" 2>/dev/null || echo "?"; }
 hooks_pid() { ss -ltnpH 'sport = :8100' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2; }   # only the one on 8100
 start_hooks() {
   nohup $uv run --quiet --project $R --extra agent lpa hooks --port 8100 >> $W/hooks.log 2>&1 &
@@ -52,7 +57,7 @@ n=$(curl -s -m 20 -H @"$out/auth" "https://api.arcade.dev/v1/tools?toolkit=lpa&u
 echo "   $n tools"
 if [ "$n" = 0 ]; then echo "STOP: Arcade does not list the lpa tools; the dashboard is not pointed at this server yet"; rm -rf "$out"; exit 2; fi
 
-h0=$(wc -l < $W/hooks.log); r0=$(sqlite3 $W/lpa.db "select count(*) from receipts" 2>/dev/null || echo "?")
+h0=$(wc -l < $W/hooks.log); r0=$(nrec)
 echo "== the five seam checks"
 check "1 allowed (admin, github)        " allowed Lpa.ListGrants github admin
 # a refusal only means something once an allowed call has gone all the way through
@@ -73,7 +78,7 @@ echo "== timing: $N allowed calls"
 h1=$(wc -l < $W/hooks.log)
 : > "$out/e2e"
 for i in $(seq "$N"); do ex Lpa.ListGrants github admin >> "$out/e2e"; done
-T=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' $W/tun_hooks.log | tail -1)
+T=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$TUN" | tail -1)
 : > "$out/tun"
 [ -n "$T" ] && for i in $(seq 20); do curl -s -m 10 -o /dev/null -w '%{time_total}\n' "$T/health" >> "$out/tun"; done
 : > "$out/local"
@@ -101,7 +106,7 @@ line("hooks /health on localhost", [float(x) * 1000 for x in open(f"{d}/local")]
 PY
 
 echo "== record"
-echo "   receipts $r0 -> $(sqlite3 $W/lpa.db 'select count(*) from receipts' 2>/dev/null || echo '?')"
+echo "   receipts $r0 -> $(nrec)"
 (cd $W && $uv run --quiet --project $R lpa export rec.jsonl >/dev/null && $uv run --quiet --project $R lpa verify rec.jsonl rec.jsonl.pub.pem) || fails=$((fails+1))
 echo "   hook requests since start:"; tail -n +$((h0+1)) $W/hooks.log | grep -o 'hook /[a-z]* answered [A-Za-z_]*' | sort | uniq -c
 rm -rf "$out"

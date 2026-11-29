@@ -21,12 +21,17 @@ import httpx
 from sqlalchemy.engine import Engine
 
 from lpa.agent import tools as lpa_tools
+from lpa import store
 from lpa.agent.tools import TOOLS, Ctx, call
+from lpa.models import REASONS
 from lpa.policy.authz import Authorizer, from_env
 from lpa.receipts import Chain
 
 PROMPT = ("Find access nobody uses. For each app, read its grants, usage and proposal groups, then propose a cut for "
-          "each class whose evidence is clear. You cannot remove access; people decide. Finish with a short summary.")
+          "each class whose evidence is clear. You cannot remove access; people decide. Finish with a short summary.\n"
+          "The apps: {apps}.\n"
+          "A class is an app, a permission set from list_grants, and a reason, one of: {reasons}. propose_cut proposes "
+          "only the grants the rules find for that class, so a class with none changes nothing.")
 SYSTEM = ("You review access for {user}. Use only the lpa tools. Propose; never claim anything was removed. "
           "If a tool says a call was denied or refused, do not retry it.")
 _SCHEMAS = {"list_grants": {"app": str}, "usage_summary": {"app": str}, "list_groups": {"app": str},
@@ -106,7 +111,15 @@ def run(eng: Engine, chain: Chain, *, user: str, today: date, authz: Authorizer 
         if not key:
             raise NotConfigured("ARCADE_API_KEY is not set: set it to run the tools through Arcade, or pass --direct")
         caller, via = ArcadeTools(key, user), "arcade"
-    return PATHS[via], anyio.run(_run, caller, user, prompt)
+    return PATHS[via], anyio.run(_run, caller, user, prompt.format(
+        apps=", ".join(apps(eng)), reasons=", ".join(f"`{r}`" for r in REASONS)))
+
+
+def apps(eng: Engine) -> list[str]:
+    """Every app with a current grant. The tools take an app but none lists them, so the prompt names them all;
+    the policy, not the list, decides which ones the agent may read."""
+    with eng.connect() as c:
+        return sorted({r.app for r in c.execute(store.grants.select().where(store.grants.c.present))})
 
 
 async def _run(caller: Callable[[str, dict[str, Any]], dict[str, Any]], user: str, prompt: str) -> str:

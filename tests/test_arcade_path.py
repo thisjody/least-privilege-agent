@@ -166,6 +166,23 @@ def test_run_picks_its_path_and_says_so(world, monkeypatch):
     assert via == run.PATHS["arcade"] and seen["ok"] == {"via": "arcade", "key": KEY}
 
 
+def test_the_prompt_names_the_apps_to_review(world, monkeypatch):
+    """None of the tools lists apps, so the run has to say which ones there are, or the model can't start."""
+    eng, chain, authz = world
+    seen = {}
+
+    async def fake_run(caller, user, prompt):
+        seen["prompt"] = prompt
+        return "done"
+    monkeypatch.setattr(run, "_run", fake_run)
+    run.run(eng, chain, user="admin", today=TODAY, authz=authz, direct=True)
+    with eng.connect() as c:
+        apps = sorted({r.app for r in c.execute(store.grants.select().where(store.grants.c.present))})
+    assert apps and all(a in seen["prompt"] for a in apps)   # every app, including the ones the agent may not read
+    from lpa.models import REASONS
+    assert all(f"`{r}`" in seen["prompt"] for r in REASONS)  # and the reasons propose_cut takes, or it has to guess
+
+
 def test_arcade_client_ignores_proxy_env():
     assert run.ArcadeTools(KEY, "admin")._http._trust_env is False
 
