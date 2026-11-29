@@ -8,7 +8,7 @@ second blind review and docs check ran on it) and the commit after this file's (
 ## The suite
 
 From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. After the second
-round's fixes: **392 passed, 6 skipped**. The skips are the live tests (`-m live`), which need a real Okta org; they
+round's fixes: **391 passed, 6 skipped**. The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
 
@@ -53,8 +53,7 @@ scripted in the repo; this list is their record.
   shared group's access stripped.
 - **Second round.** A held removal finished anyway; the authority compared without its basis; approve-except counting
   accounts already removed; `lpa auto` without deciding again; an approved card ignoring provisioning turned on
-  later; a plain BEGIN in `store.tx` (another writer gets in between); the replay counting group-held access; new
-  import rows reusing the old receipt.
+  later; the replay counting group-held access; new import rows reusing the old receipt.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
 
@@ -138,8 +137,13 @@ back and that template switched to asking first.
 
   All fixed in the following commit, each with a failing test first and a fault shown to turn it red: a held
   removal keeps its change row (so a late one is recorded and undone), finishes only under the same authority;
-  `lpa auto` decides again first; `store.tx` takes SQLite's write lock at its start; and the rest as listed. A
-  scan of the changes since `915fe6f` found nothing. One finding is narrowed rather than fixed: the Okta person check's
+  `lpa auto` decides again first; and the rest as listed, except the SQLite transaction finding, which is narrowed
+  below. A scan of the changes since `915fe6f` found nothing.
+- **Third review, of just the second round's fixes** (`99b7eb4..8f4b95a`; its scan found nothing): taking SQLite's
+  write lock for the whole of each transaction caused more than it fixed (the hooks refused calls while Okta was
+  being read; other writers failed at once), so that change was taken out and the claim narrowed instead. Its other
+  findings are narrowed below, apart from one display fix (a removal still held showed on its card as already
+  made). One finding is narrowed rather than fixed: the Okta person check's
   2 s budget doesn't cover getting a fresh OAuth token (about once an hour); a slow refresh is still a no, because
   the hook times out, but the call's receipt is written when the check returns.
 - **Docs against a fresh clone** (`915fe6f`, then `99b7eb4`; the second found three small mismatches, fixed): every number matched; four places a new reader would get stuck (uv
@@ -170,6 +174,14 @@ back and that template switched to asking first.
   later (`lpa verify` checks everything, every time).
 - **Anchors are only as independent as their bucket.** In the live check the bucket was ours; in a deployment it
   should belong to whoever checks the record.
+- **One process changing access at a time, on SQLite.** A transaction's reads there aren't isolated from another
+  process's commit. So an undo or a template switched off in the same moment as an automatic removal can let that
+  one removal through: it is on the record, and `lpa reconcile` puts it back if the class was undone. A removal that
+  lands after an undo is likewise put back by the next `lpa reconcile`, so run it on a schedule. The daily cap holds
+  for one `lpa auto` at a time.
+- **A removal already on its way** when its person signs in again still finishes; the next decide stops the rest.
+- **An approved card for an app that turned provisioning on afterwards** stops: nothing more is removed, and the
+  card stays approved. Answering it again (after a new decide, with the warning) isn't built.
 - **One unexplained failure.** The apply property test failed once in about eleven full-suite runs, as a
   Hypothesis "inconsistent data generation" error that its rerun didn't repeat. It has never failed when run alone
   (six fixed seeds) and passed the last four full runs. The cause isn't found yet.

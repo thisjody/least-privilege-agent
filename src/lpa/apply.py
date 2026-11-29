@@ -2,7 +2,8 @@
 
 Per grant (DESIGN, Part A):
   1. read the prior from the adapter; in ONE transaction write the ``apply_intent`` receipt (idem
-     ``apply:{class}:{grant}``) and the ``changes`` row (``done`` null, ``prior``), re-checking authority inside it;
+     ``apply:{class}:{grant}``) and the ``changes`` row (``done`` null, ``prior``), re-checking authority inside it (on SQLite, with one writing
+     process at a time: its reads aren't isolated from another process's commit);
   2. ``adapter.remove``;
   3. in ONE transaction write ``apply_done`` (idem ``done:{intent}``), set ``changes.done`` and ``grants.present``.
 Undo mirrors it (idems ``undo:{apply_done}`` and ``undone:{undo_intent}``). A crash anywhere leaves at most an

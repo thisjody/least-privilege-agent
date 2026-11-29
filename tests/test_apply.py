@@ -425,15 +425,3 @@ def test_an_approved_card_is_held_if_provisioning_turned_on_after_it_was_shown(w
         store.put_app(c, "app1", provisioning=True)          # after the card was decided without the warning
     apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="bob", evidence_hash=h, answer="approved")
     assert all(present(w.eng)[g] for g in ("c1", "c2", "c3"))
-
-
-def test_store_tx_holds_the_write_lock_from_its_first_read(w):
-    """A check made inside store.tx still holds when it writes: nobody else can write in between."""
-    import sqlite3
-    path = w.eng.url.database
-    with store.tx(w.eng) as c:
-        c.execute(select(store.classes.c.id)).all()          # only a read so far
-        other = sqlite3.connect(path, timeout=0.2)
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            other.execute("UPDATE classes SET state = 'rejected'")
-        other.close()

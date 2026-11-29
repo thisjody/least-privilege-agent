@@ -172,7 +172,7 @@ def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) 
     ch = store.changes.c
     # a class that went automatically before it became a card keeps those removals; they aren't the approver's
     # to answer (Undo on Applied puts them back), so the card lists only the accounts still open
-    removed = set(c.execute(select(ch.grant_id).where(ch.class_id == cl["id"])).scalars())
+    removed = set(c.execute(select(ch.grant_id).where(ch.class_id == cl["id"], ch.done.is_not(None))).scalars())
     ids = [i for i in cl["grant_ids"] if i not in removed]
     shown = _grant_rows(c, ids if show_all else ids[:SAMPLE])
     key, t = cl["key"], cl["template"]

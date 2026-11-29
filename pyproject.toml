@@ -1,6 +1,8 @@
 [project]
 name = "least-privilege-agent"
 version = "0.1.0"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 description = "An agent proposes taking away access nobody uses; classes are replayed against history, trusted ones apply, the rest go to the owner. Every call and change is a signed receipt with undo."
 requires-python = ">=3.11"
 dependencies = [

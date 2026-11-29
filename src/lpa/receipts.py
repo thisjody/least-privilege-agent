@@ -118,7 +118,7 @@ class Chain:
             return self._append(conn, kind, actor, subject, data, idem)
         for _ in range(20):
             try:
-                with store.tx(self.eng) as c:   # the last seq is read under the write lock
+                with self.eng.begin() as c:
                     return self._append(c, kind, actor, subject, data, idem)
             except IntegrityError:
                 continue   # lost the seq race to another writer, or the idem key just landed; retry reads it

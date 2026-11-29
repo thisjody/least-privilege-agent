@@ -126,4 +126,8 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
 2. **The agent's calls.** The agent never completes a call the policy didn't allow for the named person. Policy errors, timeouts and a record that can't be written are all a no.
 3. **The record.** The record verifies. A crash anywhere in apply or undo never applies twice and never loses a record.
 
-Each guarantee is a property test (`tests/test_invariants_*.py`), run against fakes that are shown to fail when the code under test is broken. The policy fake is checked case for case against a real OpenFGA server. `VERIFICATION.md` lists what ran, on which commit, and what isn't covered.
+Each guarantee is a property test (`tests/test_invariants_*.py`), run against fakes that are shown to fail when the code under test is broken. The policy fake is checked case for case against a real OpenFGA server. They hold exactly when one process changes access at a time on SQLite: run `auto`, `reconcile` and the imports from one schedule, with `lpa reconcile` on it too. If the dashboard and a scheduled run act on the same class in the same moment, one removal can get through after an undo or a template change; it is on the record, and `reconcile` puts back an undone one. `VERIFICATION.md` lists what ran, on which commit, and where the edges are.
+
+## License
+
+Apache-2.0. See `LICENSE`.
