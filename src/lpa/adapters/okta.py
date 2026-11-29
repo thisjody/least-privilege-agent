@@ -9,8 +9,10 @@
 - A grant is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
   the app user profile's ``role``; its privilege is the profile's ``privilege`` and, when that is missing or
   unknown, ``admin`` (an unknown privilege is treated as the riskiest, so it never goes automatically).
-- remove unassigns the app user; restore re-assigns it with the exact prior profile. Group grants are not changed
-  here (removing a membership removes every app the group grants).
+- ``assignments`` also reads app users held only through a group (via GROUP), and ``people`` reads each person, so
+  ``importers/okta_org.py`` can load the org. remove unassigns the app user; restore re-assigns it with the exact
+  prior profile. Group grants are never changed here (removing a membership removes every app the group grants):
+  ``snapshot`` reports one as not a direct grant, without a request, and remove and restore refuse it.
 - 429: waits until ``X-Rate-Limit-Reset`` and retries (bounded); when ``X-Rate-Limit-Remaining`` reaches 0 it waits
   for the reset instead of spending a 429. 5xx and dropped connections: bounded exponential backoff. Every call
   is safe to repeat (DELETE is idempotent, the assignment POST has set semantics).
@@ -44,7 +46,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from lpa.adapters.base import AdapterError
-from lpa.models import Grant
+from lpa.models import Grant, User
 
 _OKTA_ID = re.compile(r"^[A-Za-z0-9]{1,64}$")
 _PRIVILEGES = ("read", "write", "admin")
@@ -57,8 +59,8 @@ _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "
 
 
 # The fewest scopes: okta.apps.manage (assign/unassign app users; it also covers reading apps and app users, checked
-# live 11/28), okta.logs.read (the System Log), and okta.users.read (the gate's person check looks a login up to its
-# Okta id). The service app's admin role limits which apps it may change.
+# live 11/28), okta.logs.read (the System Log), and okta.users.read (import reads each assigned person; the gate's
+# person check looks a login up to its Okta id). The service app's admin role limits which apps it may change.
 SCOPES = ("okta.apps.manage", "okta.logs.read", "okta.users.read")
 
 
@@ -130,6 +132,28 @@ def _id(v: object, what: str) -> str:
     if not isinstance(v, str) or not _OKTA_ID.match(v):
         raise ValueError(f"{what} is not an Okta id: {v!r}")
     return v
+
+
+# Okta user statuses that mean the account is off: an admin suspended it, or it was deactivated. Every other status
+# (ACTIVE, STAGED, PROVISIONED, RECOVERY, PASSWORD_EXPIRED, LOCKED_OUT, or one we don't know) is on, so the person's
+# grants are proposed only if unused, never for being off.
+_OFF = frozenset({"SUSPENDED", "DEPROVISIONED"})
+# The base profile's userType is free text ("Employee", "Contractor", ...). Recognised values map to a kind; anything
+# else, or none, is an employee.
+_KINDS = {"employee": "employee", "contractor": "contractor", "service": "service", "service_account": "service",
+          "break_glass": "break_glass"}
+
+
+def person(u: dict, uid: str) -> User:
+    """An Okta user object as a store user: id, kind from ``profile.userType``, ``profile.department``, on or off
+    from ``status``, and ``profile.managerId`` (else ``profile.manager``) as the manager."""
+    if not isinstance(u, dict) or u.get("id") != uid:
+        raise OktaError(200, "", f"the user read for {uid} came back as another or no user")
+    prof = u.get("profile") if isinstance(u.get("profile"), dict) else {}
+    t = str(prof.get("userType") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    mgr = prof.get("managerId") or prof.get("manager")
+    return User(id=uid, kind=_KINDS.get(t, "employee"), department=str(prof.get("department") or ""),  # type: ignore[arg-type]
+                active=u.get("status") not in _OFF, manager=str(mgr) if mgr else None)
 
 
 class OktaAdapter:
@@ -320,18 +344,44 @@ class OktaAdapter:
             url, q = nxt, None
 
     # ---- reads ----------------------------------------------------------------------------------------------
-    def list_grants(self) -> list[Grant]:
+    @property
+    def apps(self) -> list[str]:
+        return list(self._apps)
+
+    def assignments(self) -> list[Grant]:
+        """Every app user of every configured app: a direct assignment (``scope == "USER"``) is ``okta:<app>:<user>``
+        with via DIRECT; one held only through a group (``scope == "GROUP"``) is ``okta:<app>:<user>:group`` with
+        via GROUP and no group named (Okta's app user does not say which group, and reading groups needs another
+        scope). A user both assigned and in a group is USER in Okta. ``granted_on`` is the day the app user was
+        created. Any API error raises; an entry without an Okta user id is skipped."""
         out: list[Grant] = []
         for app in self._apps:
             for au in self._get_all(f"/api/v1/apps/{app}/users"):
-                uid = au.get("id")
-                if au.get("scope") != "USER" or not isinstance(uid, str) or not _OKTA_ID.match(uid):
+                if not isinstance(au, dict):
+                    continue
+                uid, scope = au.get("id"), au.get("scope")
+                if scope not in ("USER", "GROUP") or not isinstance(uid, str) or not _OKTA_ID.match(uid):
                     continue
                 prof = au.get("profile") or {}
                 priv = prof.get("privilege") if prof.get("privilege") in _PRIVILEGES else "admin"
-                out.append(Grant(id=f"okta:{app}:{uid}", user=uid, app=app,
-                                 permset=str(prof.get("role") or "assigned"), privilege=priv))
+                try:
+                    on = date.fromisoformat(str(au.get("created") or "")[:10])
+                except ValueError:
+                    on = None
+                direct = scope == "USER"
+                out.append(Grant(id=f"okta:{app}:{uid}" + ("" if direct else ":group"), user=uid, app=app,
+                                 permset=str(prof.get("role") or "assigned"), privilege=priv,
+                                 via="DIRECT" if direct else "GROUP", granted_on=on))
         return sorted(out, key=lambda g: g.id)
+
+    def list_grants(self) -> list[Grant]:
+        """The direct assignments only: the grants this adapter can change."""
+        return [g for g in self.assignments() if g.via == "DIRECT"]
+
+    def people(self, ids: Iterable[str]) -> list[User]:
+        """One ``GET /api/v1/users/{id}`` per person, mapped by ``person``. Any API error raises."""
+        return [person(self._request("GET", f"{self._origin}/api/v1/users/{_id(u, 'user id')}").json(), u)
+                for u in sorted(set(ids))]
 
     def usage(self, since: datetime, until: datetime) -> list[tuple[str, str, date]]:
         """(user, app, day) for every successful single sign-on to a configured app in the System Log window. A
@@ -386,6 +436,8 @@ class OktaAdapter:
         return _id(g.app, "app id"), _id(g.user, "user id")
 
     def snapshot(self, grant: Grant) -> dict:
+        if grant.via != "DIRECT":
+            return {"present": False, "app_user": None}   # held through a group: never a direct grant to remove
         app, uid = self._ids(grant)
         try:
             b = self._request("GET", f"{self._origin}/api/v1/apps/{app}/users/{uid}").json()

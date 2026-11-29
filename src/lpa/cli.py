@@ -64,6 +64,22 @@ def import_cloudtrail(db, raw_dir):
     click.echo(json.dumps(cloudtrail.import_into(eng, raw_dir)))
 
 
+@main.command("import-okta")
+@db_opt
+def import_okta(db):
+    """Load the live Okta org (OKTA_ORG_URL, OKTA_APPS, and the service app or API token): every user assigned to
+    each app, directly or through a group, and who they are. Run it before propose, and again whenever you like: a
+    grant Okta no longer has is marked removed, never deleted, and a run that changes nothing writes nothing."""
+    from lpa.adapters.base import AdapterError
+    from lpa.adapters.okta import OktaAdapter
+    from lpa.importers import okta_org
+    eng, chain = _ctx(db)
+    try:
+        click.echo(json.dumps(okta_org.import_org(eng, chain, OktaAdapter.from_env())))
+    except (ValueError, AdapterError, okta_org.ImportFailed) as e:
+        raise click.ClickException(f"{e} (nothing was written)") from e
+
+
 @main.command("import-okta-log")
 @db_opt
 @click.argument("path", type=click.Path(exists=True))

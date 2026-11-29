@@ -27,6 +27,7 @@ src/lpa/
   seed.py        synthetic org                                       [part D: data+decide]
   importers/cloudtrail.py  flaws.cloud CloudTrail -> users/grants/usage [part D]
   importers/okta_syslog.py Okta System Log exports + daily live read -> usage [lane H]
+  importers/okta_org.py    a live Okta org's app assignments + people -> users/grants [lane H]
   rules.py       candidates(): the deterministic evidence behind propose_cut [part D]
   decide.py      severity, replay, route; writes classes + decide receipts [part D]
   adapters/base.py, fake.py, okta.py   remove/restore one grant        [part A: apply]
@@ -36,7 +37,7 @@ src/lpa/
   gateway/core.py    gate_call(): the one function both the hooks and the in-repo test path call [part G]
   agent/tools.py, agent/run.py   arcade-mcp tools + Claude Agent SDK runner [part G]
   web/app.py, web/templates/     server-rendered dashboard            [part W: dashboard]
-  cli.py         lpa seed | propose | decide | auto | serve | hooks | worker | verify | reconcile [integration, Er]
+  cli.py         lpa seed | import-okta | propose | decide | auto | serve | hooks | worker | verify | reconcile [integration, Er]
 ```
 
 ## Contracts (code against these exactly; don't change one without telling Er)
@@ -66,6 +67,7 @@ src/lpa/
   - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
   - It is idempotent per (class id, evidence_hash).
 - `importers/okta_syslog.py` is where Okta usage history comes from. `import_files(eng, chain, path, *, apps, today=None) -> dict` reads System Log exports (the year from the customer's archive). `collect(eng, chain, adapter, *, now=None) -> dict` reads the live log since a cursor through `OktaAdapter.usage`. Both map the adapter's way (person = actor id, app = app instance id, day = the date of `published`, which Okta writes in UTC), write whole days only, and insert only rows that aren't there. The importer keeps successful `user.authentication.sso` to a watched AppInstance; the collector keeps what `OktaAdapter.usage` returns. Both report `longest_gap_days` over the whole stored history, because the replay reads a day with no rows as a day of disuse. Each run writes one `import` receipt in the same transaction as its rows; the latest collect receipt's `until` is the cursor.
+- `importers/okta_org.py` is where a real Okta org's users and grants come from. `import_org(eng, chain, adapter) -> dict` reads every app user of each app in OKTA_APPS (`OktaAdapter.assignments`: direct is `okta:<app>:<user>`, through a group is `okta:<app>:<user>:group` with via GROUP) and each assigned person (`OktaAdapter.people`), then writes them in one transaction with one `import` receipt. Any API error writes nothing. Re-running writes only what differs; a grant Okta no longer has is marked not present, never deleted; a grant with an apply or undo in flight is left alone; a run with no change writes no receipt.
 - The CloudTrail importer is ported from `ok2:src/lpa/world/importers/cloudtrail.py`. It maps into users, grants and usage: principal → user, eventSource → app, eventName → permset. It is tested on a tiny fixture.
 
 ### Part A: apply and undo

@@ -16,6 +16,9 @@ Modelled, because the real service does it and a client must survive it:
 - Lost responses: ``drop_response(method, path)`` commits server-side, then drops the connection.
   ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted.
 - System Log: ``sso(user, app, published)`` adds a sign-on event; ``events`` records every effective change.
+- Users: ``GET /api/v1/users/{id}`` (``okta.users.read``) returns the user object: ``status`` and ``profile``, set
+  with ``seed_user``; a user only seeded as an app user is ACTIVE with a bare profile. Unknown id: 404 E0000007.
+- App users carry ``scope`` (USER direct, GROUP through a group) and ``created``.
 - App objects: ``GET /api/v1/apps/{id}`` carries ``features``, the app's enabled provisioning features
   (``set_features(app, [...])``; ``None`` leaves the field out, as an unreadable answer).
 """
@@ -25,6 +28,7 @@ import base64
 import copy
 import json
 import re
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.exceptions import InvalidSignature
@@ -66,9 +70,11 @@ _ROUTES = [
     ("DELETE", re.compile(rf"^/api/v1/apps/{_ID}/users/{_ID}$"), "unassign"),
     ("GET", re.compile(r"^/api/v1/logs$"), "logs"),
     ("GET", re.compile(rf"^/api/v1/apps/{_ID}$"), "get_app"),
+    ("GET", re.compile(rf"^/api/v1/users/{_ID}$"), "get_user"),
 ]
 _SCOPE = {"app_users": "okta.apps.read", "get_app_user": "okta.apps.read", "get_app": "okta.apps.read",
-          "assign": "okta.apps.manage", "unassign": "okta.apps.manage", "logs": "okta.logs.read"}
+          "assign": "okta.apps.manage", "unassign": "okta.apps.manage", "logs": "okta.logs.read",
+          "get_user": "okta.users.read"}
 
 
 def _b64d(s: str) -> bytes:
@@ -82,6 +88,8 @@ class OktaFake(BaseAdapter):
         self.token, self.clock, self.base_url = token, clock, base_url.rstrip("/")
         self.rate_limit, self.page_size, self.max_limit = rate_limit, page_size, max_limit
         self.users: set[str] = set()
+        self.people: dict[str, dict] = {}                 # uid -> {"status", "profile"} (seed_user)
+        self.created: dict[tuple[str, str], str] = {}     # (app, uid) -> when the app user was created
         self.app_users: dict[str, dict[str, dict]] = {}
         self.features: dict[str, list[str] | None] = {}   # app -> its enabled provisioning features (None: absent)
         self.log: list[dict] = []
@@ -109,9 +117,15 @@ class OktaFake(BaseAdapter):
         self.tokens.clear()
 
     # ---- seeding ----
-    def seed_app_user(self, app: str, uid: str, profile: dict | None = None, scope: str = "USER") -> None:
+    def seed_app_user(self, app: str, uid: str, profile: dict | None = None, scope: str = "USER",
+                      created: str = "2025-01-15T09:30:00.000Z") -> None:
         self.users.add(uid)
         self.app_users.setdefault(app, {})[uid] = {"scope": scope, "profile": copy.deepcopy(profile or {})}
+        self.created[(app, uid)] = created
+
+    def seed_user(self, uid: str, status: str = "ACTIVE", profile: dict | None = None) -> None:
+        self.users.add(uid)
+        self.people[uid] = {"status": status, "profile": copy.deepcopy(profile or {})}
 
     def set_features(self, app: str, features: list[str] | None) -> None:
         self.app_users.setdefault(app, {})
@@ -286,12 +300,14 @@ class OktaFake(BaseAdapter):
         return self._resp(req, 200, page, dict(rl, Link=", ".join(links)))
 
     # ---- handlers ----
-    @staticmethod
-    def _obj(uid: str, a: dict) -> dict:
-        return {"id": uid, "scope": a["scope"], "status": "PROVISIONED", "profile": copy.deepcopy(a["profile"])}
+    def _obj(self, app: str, uid: str, a: dict) -> dict:
+        return {"id": uid, "scope": a["scope"], "status": "PROVISIONED", "created": self.created.get((app, uid)),
+                "profile": copy.deepcopy(a["profile"]), "_links": {"user": {"href": f"/api/v1/users/{uid}"}}}
 
     def _h_app_users(self, req, rl, q, body, app):
-        items = [self._obj(uid, a) for uid, a in sorted(self.app_users.get(app, {}).items())]
+        if app not in self.app_users:
+            return self._err(req, 404, "E0000007", f"{app} (App)", rl)
+        items = [self._obj(app, uid, a) for uid, a in sorted(self.app_users.get(app, {}).items())]
         return self._page(req, rl, q, items)
 
     def _h_get_app_user(self, req, rl, q, body, app, uid):
@@ -300,7 +316,7 @@ class OktaFake(BaseAdapter):
         a = self.app_users.get(app, {}).get(uid)
         if a is None:
             return self._err(req, 404, "E0000007", f"{uid} (AppUser)", rl)
-        return self._resp(req, 200, self._obj(uid, a), rl)
+        return self._resp(req, 200, self._obj(app, uid, a), rl)
 
     def _h_assign(self, req, rl, q, body, app):
         if not isinstance(body, dict) or not isinstance(body.get("id"), str):
@@ -310,17 +326,27 @@ class OktaFake(BaseAdapter):
             return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
         new = {"scope": body.get("scope", "USER"), "profile": copy.deepcopy(body.get("profile") or {})}
         cur = self.app_users.setdefault(app, {}).get(uid)
+        self.created.setdefault((app, uid), datetime.fromtimestamp(self.clock.now(), timezone.utc)
+                                .strftime("%Y-%m-%dT%H:%M:%S.000Z"))
         if cur != new:
             self.app_users[app][uid] = new
             self.events.append({"eventType": "application.user_membership.add", "app": app, "user": uid})
-        return self._resp(req, 200, self._obj(uid, new), rl)
+        return self._resp(req, 200, self._obj(app, uid, new), rl)
 
     def _h_unassign(self, req, rl, q, body, app, uid):
         if uid not in self.app_users.get(app, {}):
             return self._err(req, 404, "E0000007", f"{uid} (AppUser)", rl)
         del self.app_users[app][uid]
+        self.created.pop((app, uid), None)
         self.events.append({"eventType": "application.user_membership.remove", "app": app, "user": uid})
         return self._resp(req, 204, None, rl)
+
+    def _h_get_user(self, req, rl, q, body, uid):
+        if uid not in self.users:
+            return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
+        p = self.people.get(uid, {"status": "ACTIVE", "profile": {}})
+        return self._resp(req, 200, {"id": uid, "status": p["status"], "created": "2024-06-01T00:00:00.000Z",
+                                     "profile": {"login": f"{uid}@example.test", **copy.deepcopy(p["profile"])}}, rl)
 
     def _h_get_app(self, req, rl, q, body, app):
         if app not in self.app_users:
