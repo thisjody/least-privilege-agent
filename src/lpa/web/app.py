@@ -42,6 +42,7 @@ RECORD_LIMIT = 50     # latest records shown
 SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active: then Okta is asked again (and the groups re-read)
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
+CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (another server signed it)
 ANSWERS = ("approved", "approved_except", "rejected")
 RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
 REASON = {"unused": "haven't used it in {w} days",
@@ -58,7 +59,13 @@ HEADERS = [(b"content-security-policy", b"default-src 'self'; frame-ancestors 'n
 
 
 def _now() -> float:
+    """Wall-clock time, for the sign-in time kept in the session cookie."""
     return time.time()
+
+
+def _mono() -> float:
+    """A clock that never steps back, for when the next full check of the record is due."""
+    return time.monotonic()
 
 
 def _one_line(text: str, limit: int = 200) -> str:
@@ -193,7 +200,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if dev_user:
             return dev_user
         u, at = request.session.get("user"), request.session.get("at")
-        if u and isinstance(at, int) and 0 <= _now() - at <= SIGN_IN_FOR:
+        if u and isinstance(at, int) and -CLOCK_SKEW <= _now() - at <= SIGN_IN_FOR:
             return u
         if u:   # expired: sign in again, which asks Okta (and re-reads the groups)
             request.session.clear()
@@ -399,7 +406,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         runs at a time, so many visits cost no more than one."""
         pk = chain.signer.public_key
         with check_lock:
-            now = _now()
+            now = _mono()
             if checked["full_at"] is None or now - checked["full_at"] >= FULL_CHECK_EVERY:
                 rs = chain.all()
                 checked.update(full_at=now, n=len(rs), prev=rs[-1]["id"] if rs else None,
@@ -414,15 +421,23 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     def record(request: Request) -> HTMLResponse:
         who(request)
+        shown = chain.latest(RECORD_LIMIT)       # read first, so every row shown is covered by the check below
         total, problems = check_record()
         latest = [dict(seq=r["body"]["seq"], at=r["body"]["at"], kind=KIND.get(r["body"]["kind"], r["body"]["kind"]),
                        actor=r["body"]["actor"], subject=r["body"]["subject"], id=r["id"][:12],
                        data=json.dumps(r["body"]["data"], sort_keys=True)[:160])
-                  for r in chain.latest(RECORD_LIMIT)]
+                  for r in shown]
         return render(request, "record.html", latest=latest, total=total, problems=problems)
 
+    def signed_in(request: Request) -> bool:
+        try:
+            who(request)
+            return True
+        except HTTPException:
+            return False
+
     def login(request: Request) -> Response:
-        if dev_user:
+        if dev_user or signed_in(request):   # a link to /login can't start a sign-in over a live one
             return back("/cards")
         from lpa.web.oidc import SignInError
         try:
@@ -439,7 +454,6 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             user, member_of = oidc.finish(request.session, dict(request.query_params))
         except SignInError as e:
             log.warning("sign-in refused: %s", _one_line(str(e)))
-            request.session.pop("user", None)
             return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
         request.session.clear()
         request.session["user"] = user

@@ -208,10 +208,26 @@ def test_a_session_with_no_sign_in_time_is_not_signed_in(client, fake, monkeypat
 
 
 def test_a_stray_callback_leaves_a_signed_in_session_alone(client, fake):
-    """A cross-site link to /callback must not sign anyone out (sign-out needs the form's CSRF token)."""
+    """Cross-site links to /callback, or to /login and then /callback, must not sign anyone out (sign-out needs the
+    form's CSRF token)."""
     _sign_in(client, fake)
     r = client.get("/callback", params={"error": "x"}, follow_redirects=False)
     assert r.status_code == 303 and signed_in(client)
+    assert client.get("/login", follow_redirects=False).headers["location"] == "/cards"   # no new sign-in started
+    client.get("/callback", params={"code": "c1", "state": "not-mine"}, follow_redirects=False)
+    assert signed_in(client)
+
+
+def test_a_sign_in_time_may_be_a_little_ahead_of_this_server(client, fake, monkeypatch):
+    """With several dashboard servers, one whose clock is a little behind still accepts a fresh sign-in."""
+    from lpa.web import app as app_mod
+    clock = [3_000_000.0]
+    monkeypatch.setattr(app_mod, "_now", lambda: clock[0])
+    _sign_in(client, fake)
+    clock[0] -= 30                                           # this server's clock 30 s behind the signer's: still in
+    assert signed_in(client)
+    clock[0] -= 61                                           # but a sign-in time 91 s in the future is refused
+    assert not signed_in(client)
 
 
 def test_the_callback_error_cannot_forge_log_lines(client, fake, caplog):

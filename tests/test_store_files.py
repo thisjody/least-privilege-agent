@@ -21,12 +21,21 @@ def test_a_new_database_is_owner_only(tmp_path):
         assert mode(p) == 0o600, p.name
 
 
-def test_an_existing_readable_database_is_tightened(tmp_path):
+def test_an_existing_database_loses_access_for_other_users_but_keeps_its_group(tmp_path):
     p = tmp_path / "old.db"
     p.touch()
-    p.chmod(0o644)
+    p.chmod(0o664)
     store.connect(f"sqlite:///{p}")
-    assert mode(p) == 0o600
+    assert mode(p) == 0o660
+
+
+def test_a_database_someone_else_owns_is_left_alone(tmp_path, monkeypatch):
+    p = tmp_path / "theirs.db"
+    p.touch()
+    p.chmod(0o644)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(p).st_uid + 1)   # as if another account owned it
+    store.connect(f"sqlite:///{p}")
+    assert mode(p) == 0o644
 
 
 def test_memory_databases_are_left_alone():

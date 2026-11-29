@@ -109,7 +109,8 @@ def default_url() -> str:
 
 def _private_sqlite_file(url: str) -> None:
     """The SQLite file holds every person's access and sign-in history: create it readable by its owner only (SQLite
-    gives its -wal and -shm files the same mode), and tighten one that already exists."""
+    gives its -wal and -shm files the same mode). An existing file we own loses any access for other users (a group
+    the owner shared it with keeps its access); a file someone else owns is left as it is."""
     path = make_url(url).database
     if not path or path == ":memory:" or path.startswith("file:"):
         return
@@ -118,8 +119,12 @@ def _private_sqlite_file(url: str) -> None:
     except FileExistsError:
         pass
     for p in (path, f"{path}-wal", f"{path}-shm"):
-        if os.path.exists(p) and os.stat(p).st_mode & 0o077:
-            os.chmod(p, 0o600)
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            continue
+        if st.st_uid == os.geteuid() and st.st_mode & 0o007:
+            os.chmod(p, st.st_mode & 0o770)
 
 
 def connect(url: str | None = None) -> Engine:

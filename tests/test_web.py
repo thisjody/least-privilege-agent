@@ -399,7 +399,7 @@ def _tamper(eng, seq):
 def _record_client(world, as_user, monkeypatch):
     from lpa.web import app as app_mod
     clock = [1_000_000.0]
-    monkeypatch.setattr(app_mod, "_now", lambda: clock[0])
+    monkeypatch.setattr(app_mod, "_mono", lambda: clock[0])
     full = []
     real_all = Chain.all
     monkeypatch.setattr(Chain, "all", lambda self: full.append(1) or real_all(self))
@@ -435,3 +435,16 @@ def test_the_whole_record_is_checked_again_each_minute(world, as_user, fake_appl
     _tamper(eng, 1)
     clock[0] += 61
     assert "Check failed" in cl.get("/record").text and len(full) == 2
+
+
+def test_a_clock_step_back_does_not_stop_the_full_check(world, as_user, fake_apply, monkeypatch):
+    """The minute is measured on a clock that never steps back; the wall clock can (NTP, a VM resume)."""
+    from lpa.web import app as app_mod
+    eng, chain = world
+    cl, clock, full = _record_client(world, as_user, monkeypatch)
+    monkeypatch.setattr(app_mod, "_now", lambda: 0.0)        # the wall clock jumps back years
+    _add(chain, 2)
+    assert "are signed and in order" in cl.get("/record").text
+    _tamper(eng, 0)
+    clock[0] += 61
+    assert "Check failed" in cl.get("/record").text
