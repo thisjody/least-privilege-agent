@@ -1,48 +1,70 @@
 # Verification
 
-What was checked, on which commit, and what isn't covered. Code commits: `7fa28b0` (live runs and the
-first scan), `58f5873` (the scan fixes) and `2de6968` (fixes from reviewing those); this file and anything after it
-are noted below. Everything ran on a Linux box (Python 3.13, uv), never on a laptop.
+What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
+on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
+fixes; the blind review and the fresh-clone docs check ran on it), and `b8761b5` (after fixing what those found).
 
 ## The suite
 
-`uv run --extra agent pytest`: **361 passed, 5 skipped** at `2de6968` (344 at `7fa28b0`). The 5 skips are the live tests, which need a
-real Okta org (`-m live`); they were run on their own against one (below).
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. At `b8761b5`: **384
+passed, 6 skipped**, four runs in a row. The skips are the live tests (`-m live`), which need a real Okta org; they
+were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
+(v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
 
 The three guarantees in the README are property tests (`tests/test_invariants_apply.py`,
 `tests/test_invariants_gateway.py`, and the record checks they share). They draw random worlds, faults and
-interleavings and check the invariant after every step.
+interleavings and check the invariant after every step. The apply test checks, among the rest, that an undo never
+makes a removal, and that every change was allowed when it was made.
 
 ## Fakes that are shown to fail
 
 A fake only proves something if the test using it fails when the code is wrong. For each check below, the fault was
-put into the code under test, the test was seen to fail, and the fault was taken out.
+put into the code under test by hand, the test was seen to fail, and the fault was taken out. These runs aren't
+scripted in the repo; this list is their record.
 
 - **Policy (person and agent).** Org answer cached; org never asked (the I2 property goes red); a truthy non-`True`
   org answer taken as yes; org error not caught; any Okta 404 read as no; Okta ids not validated; org asked first;
   no shared time budget for OpenFGA; `user reader app` allowed back into the model; `policy-init` copying person
-  access. Two of these stayed green at first; the tests were strengthened until they went red. The OpenFGA fake is
-  checked case for case against a real OpenFGA v1.22.1 server (`tests/test_authz_contract.py`).
+  access; the OpenFGA key not sent; the key file's mode not checked. The OpenFGA fake is checked case for case
+  against the real server.
 - **Okta.** Routing skips the provisioning branch; missing `features` read as off; provisioning left out of the
   evidence hash; an unread app read as off; wrong token `aud`; no early token refresh; no refresh on 401;
   redirects followed; fixed `jti`; one-hour `exp`; unusable `expires_in` accepted; failed sign-ins counted as use.
+- **Okta import.** A gone assignment deleted instead of marked; an in-flight change not skipped; a run with no change
+  still writing a receipt; an unchanged grant rewritten; the watched-app filter dropped; errors reading people
+  swallowed; an app 404 read as nobody assigned; only the first page read; a group assignment taken as direct; a
+  group grant sharing the direct grant's id; STAGED read as off; status ignored; `userType` ignored; the person's
+  id not checked; `granted_on` not read; group grants proposed.
 - **Sign-in history.** Failed sign-ins counted; no dedupe; cursor ignored; cursor committed before the rows; archive
-  older than 90 days dropped; app id taken from any target type (green at first, then a test case added); byte-order
-  mark kept; gap measured over one import; today's partial day written; one-hour overlap; no line-by-line fallback.
+  older than 90 days dropped; app id taken from any target type; byte-order mark kept; gap measured over one import;
+  today's partial day written; one-hour overlap; no line-by-line fallback.
+- **Apply.** A removal still in flight finished after its authority was gone (the property test and two unit tests
+  go red); the drift guard read from the class's current route; provisioning not re-read at apply time; an undo
+  settling every grant of its class; a template written without its record.
 - **Arcade path.** Guard lets every path through; Arcade's success flag ignored; Arcade down swallowed; a refusal
   not flagged to the model; a "success" with no value accepted; a policy passed on the Arcade path ignored; proxy
   environment trusted; the timing log outside the deny path; the prompt naming no apps; the prompt naming no reasons.
+- **Dashboard.** No absolute sign-in lifetime; no sign-in time stored; no host check; dev mode binding beyond
+  loopback; the raw callback error logged; a full record check on every visit; new receipts not checked; no full
+  check after the first; the wall clock for the full check; a stray callback signing out; `/login` starting a sign-in
+  over a live one; no clock-skew allowance; the database file left readable, a file someone else owns changed, a
+  shared group's access stripped.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
 
 ## Live runs
 
 **Okta** (an Okta Integrator org, `lpa-test-*` apps and users only, OAuth service app with `private_key_jwt`, no
-API token): the adapter reads apps, assignments and provisioning; removes and restores one assignment; reads real
-SAML sign-ins from the System Log; and the per-call person check asks the org over OAuth.
+API token for any `lpa` command):
+- the adapter reads apps, assignments and provisioning; removes and restores one assignment; reads real SAML
+  sign-ins from the System Log; and the per-call person check asks the org over OAuth;
+- `lpa import-okta` loaded 7 direct assignments, 6 people and 3 apps; a second run changed and wrote nothing. A
+  temporary change to one test user (made a suspended contractor, then put back) was picked up both ways;
+- `collect-okta-log`, `policy-init --org okta`, `propose` and `decide --org okta` then found real classes. Nothing was
+  approved or applied against the org in that run.
 
-**Arcade** (`scripts/live_arcade_check.sh 50`; Arcade calls our Contextual Access hooks and our tool server through
-two Cloudflare quick tunnels; agent side in a real OpenFGA, person side from the demo org):
+**Arcade** (`scripts/live_arcade_check.sh 50` at `7fa28b0`; Arcade calls our Contextual Access hooks and our tool
+server through two Cloudflare quick tunnels; agent side in a real OpenFGA, person side from the demo org):
 
 | Check | Result |
 |---|---|
@@ -67,50 +89,65 @@ Most of the end-to-end time is the network path (Arcade's cloud to the tunnels a
 by policy and not retried; 6 classes proposed. `lpa decide` then sent 4 automatically and 2 to a card (one on the
 replay, one because the app deprovisions). The record exported and verified: 340 receipts, chain intact.
 
+**The demo, from a fresh clone** (`915fe6f`, then again after the docs fixes): every number in the README's "What
+one run looks like" matched. `scripts/demo.sh --serve-as it.lead` then undid an automatic class: all 500 grants came
+back and that template switched to asking first.
+
 ## Reviews
 
-- Independent read-only reviews of each part's diff before merge; findings fixed (see the commit messages).
-- **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `7fa28b0`): 55 researchers, 33
-  candidates, 7 confirmed by its verifiers: 0 critical, 0 high, 1 medium, 6 low. All 7 fixed in `58f5873`, each
-  with a failing test first and a fault shown to turn it red:
-  - a dashboard sign-in now lasts one hour however active, then Okta is asked again (a removed approver is out
-    within the hour);
+- **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
+- **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `7fa28b0`): 7 findings confirmed by
+  its verifiers (0 critical, 0 high, 1 medium, 6 low), all fixed in `58f5873`:
+  - a dashboard sign-in lasts one hour however active, then Okta is asked again;
   - the dashboard answers only on its own address, and dev mode only on this machine;
   - the sign-in error is logged as one safe line;
-  - `/record` checks new receipts on every visit and the whole record at most once a minute, one check at a time;
+  - `/record` checks new receipts on every visit and the whole record at most once a minute;
   - OpenFGA requires a preshared key, and `scripts/live_openfga.sh` reuses only the server it started;
   - a stray `/callback` no longer signs anyone out;
   - the database file is created readable by its owner only.
 
-  The fix commit was scanned again on its own (changes only, high effort): 0 findings. An independent review of
-  the same commit found what the rescan didn't: the sign-out fix could still be reached in two steps (`/login`
-  then `/callback`), the file-mode fix could crash or lock out a database shared by a group, and the
-  once-a-minute check could stop on a clock step back. All fixed in `2de6968`, with faults shown to turn their
-  tests red, except one line that the `/login` fix made unreachable (a failed callback no longer drops the user;
-  no test can reach it, so it is removed, not tested).
-- Blind review of the final commit: see below.
-- Docs checked against a fresh clone: see below.
+  The fix commit, scanned again (changes only, high effort): 0 findings. An independent review of it found three
+  more (the sign-out fix still reachable in two steps, the file-mode fix breaking a database shared by a group, the
+  once-a-minute check stopping on a clock step back), fixed in `2de6968`.
+- **Blind review of `915fe6f`** (a reviewer that had seen none of the build; it ran the suite and the demo):
+  - undo, and reconcile, could make a removal that had failed earlier and then restore it. On an app with
+    provisioning that could delete the account undo was meant to protect;
+  - the drift guard was skipped for a class that went automatically and was later re-routed to a card;
+  - provisioning was read only when a class was decided, not again before each automatic removal;
+  - nothing loaded a real Okta org's assignments or people, so the real-org path had nothing to act on;
+  - undoing a class part-way through quietly settled the grants it never touched;
+  - claims in this file that a fresh clone couldn't back (the test command, sections that didn't exist).
+
+  All fixed by `b8761b5`, each with a failing test first; the Okta path now has `lpa import-okta` and `lpa template`.
+- **Docs against a fresh clone** (`915fe6f`): every number matched; four places a new reader would get stuck (uv
+  on the PATH, the undo step's user, the offline check reading an empty record, settings never named) are fixed.
+- **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
 
 ## Not covered
 
 - **One agent run.** The model's choices vary between runs; the guarantees don't depend on them (every call is
   checked), but the run's numbers are one sample.
-- **The live Arcade loop used the demo org for the person's side.** The person check against real Okta was run on
-  its own, not inside the Arcade loop.
+- **The real-org path end to end.** Import, history, propose and decide ran against the test org; approving and
+  applying there did not (the adapter's remove and restore were checked live on their own). Group assignments
+  weren't run live (the test org has none).
+- **The live Arcade loop used the demo org for the person's side**, and ran before OpenFGA required its key (the
+  keyed server is checked in the contract test and was started and reused live by the script).
 - **Quick tunnels.** Live hooks ran behind Cloudflare quick tunnels on one box, not a production deployment; the
   timings include them.
-- **A deactivated person who is still assigned** counts as assigned. Okta's assignment, not the person's status,
-  is what's read.
-- **The OAuth person check** needs either Okta user ids as the user names or the `okta.users.read` scope.
-- **Usage is sign-ins.** Access used without a sign-in Okta sees (API tokens, sessions older than the window) looks
-  unused. The replay measures how often that has mattered in the past; it can't see what the logs never held.
-- **A sign-in can outlast its revocation by up to an hour.** Okta is asked again at each sign-in, not on every
-  click; a copied session cookie also stays valid until its hour is up.
-- **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
+- **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
+  ended only once the account is off (Okta has no contract end date); a service or break-glass account is only
+  recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.
+- **Usage is sign-ins.** Access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The
+  replay measures how often that mattered in the past; it can't see what the logs never held.
+- **An undo resets the grant's age.** The restored assignment is new in Okta, so it isn't called unused for 90 days.
+- **An import running while a change is applied** can mark that grant present again until the next import.
+- **One request per person** on import; not measured on a large org.
+- **A sign-in can outlast its revocation by up to an hour**, and a copied session cookie stays valid until its hour
+  is up. **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
   later (`lpa verify` checks everything, every time).
-- **The live Arcade timings above were taken before OpenFGA required its key.** The keyed server is checked case for
-  case in the contract test and was started and reused live by the script, but the 50-call timing wasn't re-run.
 - **Anchors are only as independent as their bucket.** In the live check the bucket was ours; in a deployment it
   should belong to whoever checks the record.
-- **Not run:** soak, load or mutation testing. No claim here depends on them (no throughput or unattended-running
-  claim is made).
+- **One unexplained failure.** The apply property test failed once in about eleven full-suite runs, as a
+  Hypothesis "inconsistent data generation" error that its rerun didn't repeat. It has never failed when run alone
+  (six fixed seeds) and passed the last four full runs. The cause isn't found yet.
+- **Not run:** soak, load or mutation testing. No claim here depends on them.
