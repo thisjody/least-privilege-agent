@@ -177,3 +177,52 @@ def test_groups_claim_is_kept_for_approver_checks(tmp_path, fake, okta_env):
         page = cl.get("/templates").text
         assert ('name="permset" value="admin"' in page) is can          # the edit form shows only to members
         assert 'name="permset" value="viewer"' not in page
+
+
+def _sign_in(client, fake):
+    q = begin(client, fake)
+    r = client.get("/callback", params={"code": "c1", "state": q["state"]}, follow_redirects=False)
+    assert r.status_code == 303 and signed_in(client)
+
+
+def test_a_sign_in_lasts_an_hour_however_active(client, fake, monkeypatch):
+    """Activity doesn't extend it: after an hour the person signs in again, so Okta is asked again (a removed or
+    deactivated approver is out within the hour, and their groups are re-read)."""
+    from lpa.web import app as app_mod
+    clock = [2_000_000.0]
+    monkeypatch.setattr(app_mod, "_now", lambda: clock[0])
+    _sign_in(client, fake)
+    for _ in range(6):                                       # busy all hour
+        clock[0] += 590
+        assert signed_in(client)
+    clock[0] += 70
+    assert client.get("/cards", follow_redirects=False).headers["location"] == "/login"
+    assert not signed_in(client)                             # the old session is gone, not just refused once
+
+
+def test_a_session_with_no_sign_in_time_is_not_signed_in(client, fake, monkeypatch):
+    from lpa.web import app as app_mod
+    _sign_in(client, fake)
+    monkeypatch.setattr(app_mod, "_now", lambda: -1.0)       # a sign-in time in the future is refused too
+    assert not signed_in(client)
+
+
+def test_a_stray_callback_leaves_a_signed_in_session_alone(client, fake):
+    """A cross-site link to /callback must not sign anyone out (sign-out needs the form's CSRF token)."""
+    _sign_in(client, fake)
+    r = client.get("/callback", params={"error": "x"}, follow_redirects=False)
+    assert r.status_code == 303 and signed_in(client)
+
+
+def test_the_callback_error_cannot_forge_log_lines(client, fake, caplog):
+    begin(client, fake)
+    with caplog.at_level("WARNING", logger="lpa.web"):
+        client.get("/callback", params={"error": "x\n2026-11-29 approve done for okta|admin|unused\r"},
+                   follow_redirects=False)
+    msgs = [r.getMessage() for r in caplog.records if r.name == "lpa.web"]
+    assert msgs and all("\n" not in m and "\r" not in m for m in msgs)
+
+
+def test_okta_mode_answers_only_on_its_own_address(client, fake):
+    assert client.get("/login", follow_redirects=False).status_code == 303
+    assert client.get("http://evil.test/login", follow_redirects=False).status_code == 400

@@ -12,9 +12,12 @@ import json
 import logging
 import os
 import secrets
+import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import case, func, select
@@ -23,6 +26,7 @@ from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
@@ -35,6 +39,9 @@ log = logging.getLogger("lpa.web")
 HERE = Path(__file__).parent
 SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
+SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active: then Okta is asked again (and the groups re-read)
+FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
+LOCAL_HOSTS = ["localhost", "127.0.0.1"]
 ANSWERS = ("approved", "approved_except", "rejected")
 RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
 REASON = {"unused": "haven't used it in {w} days",
@@ -48,6 +55,15 @@ STATE = {"approved": "Approved", "approved_except": "Approved with exceptions", 
 HEADERS = [(b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; form-action 'self'"),
            (b"x-frame-options", b"DENY"), (b"x-content-type-options", b"nosniff"),
            (b"referrer-policy", b"same-origin"), (b"cache-control", b"no-store")]
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _one_line(text: str, limit: int = 200) -> str:
+    """Text from outside (a query parameter in an error) made safe for one log line."""
+    return "".join(ch if ch.isprintable() else "?" for ch in text)[:limit]
 
 
 class _SecurityHeaders:
@@ -165,11 +181,23 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     jenv = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(default=True))
     jenv.filters["plural"] = _plural
 
+    if oidc is not None:
+        host = urlsplit(os.environ.get("LPA_BASE_URL", "").strip()).hostname
+        if not host:
+            raise RuntimeError("LPA_BASE_URL must be set to the dashboard's address for Okta sign-in.")
+        hosts = [host]
+    else:
+        hosts = LOCAL_HOSTS   # dev mode answers only on this machine's own names (no DNS rebinding)
+
     def who(request: Request) -> str:
-        u = dev_user or request.session.get("user")
-        if not u:
-            raise HTTPException(303, headers={"Location": "/login"})
-        return u
+        if dev_user:
+            return dev_user
+        u, at = request.session.get("user"), request.session.get("at")
+        if u and isinstance(at, int) and 0 <= _now() - at <= SIGN_IN_FOR:
+            return u
+        if u:   # expired: sign in again, which asks Okta (and re-reads the groups)
+            request.session.clear()
+        raise HTTPException(303, headers={"Location": "/login"})
 
     def groups(request: Request) -> tuple[str, ...]:
         """The signed-in person's Okta groups, from the ID token at sign-in."""
@@ -363,15 +391,35 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         flash(request, f"Saved {permset}. The change is in the record.")
         return back("/templates")
 
+    checked: dict[str, Any] = {"full_at": None, "n": 0, "prev": None, "problems": []}
+    check_lock = threading.Lock()
+
+    def check_record() -> tuple[int, list[str]]:
+        """The whole record is checked at most once a minute; in between, only the receipts added since. One check
+        runs at a time, so many visits cost no more than one."""
+        pk = chain.signer.public_key
+        with check_lock:
+            now = _now()
+            if checked["full_at"] is None or now - checked["full_at"] >= FULL_CHECK_EVERY:
+                rs = chain.all()
+                checked.update(full_at=now, n=len(rs), prev=rs[-1]["id"] if rs else None,
+                               problems=receipts.verify(rs, pk))
+            else:
+                new = chain.since(checked["n"])
+                if new:
+                    checked["problems"] = checked["problems"] + receipts.verify(new, pk, start=checked["n"],
+                                                                                prev=checked["prev"])
+                    checked.update(n=checked["n"] + len(new), prev=new[-1]["id"])
+            return checked["n"], list(checked["problems"])
+
     def record(request: Request) -> HTMLResponse:
         who(request)
-        rs = chain.all()
-        problems = receipts.verify(rs, chain.signer.public_key)
+        total, problems = check_record()
         latest = [dict(seq=r["body"]["seq"], at=r["body"]["at"], kind=KIND.get(r["body"]["kind"], r["body"]["kind"]),
                        actor=r["body"]["actor"], subject=r["body"]["subject"], id=r["id"][:12],
                        data=json.dumps(r["body"]["data"], sort_keys=True)[:160])
-                  for r in reversed(rs[-RECORD_LIMIT:])]
-        return render(request, "record.html", latest=latest, total=len(rs), problems=problems)
+                  for r in chain.latest(RECORD_LIMIT)]
+        return render(request, "record.html", latest=latest, total=total, problems=problems)
 
     def login(request: Request) -> Response:
         if dev_user:
@@ -380,22 +428,23 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         try:
             return back(oidc.start(request.session))
         except SignInError as e:
-            log.warning("sign-in start failed: %s", e)
+            log.warning("sign-in start failed: %s", _one_line(str(e)))
             return render(request, "signed_out.html", 502, message="Okta could not be reached. Try again shortly.")
 
     def callback(request: Request) -> Response:
         from lpa.web.oidc import SignInError
-        if dev_user:
-            return back("/cards")
+        if dev_user or "oidc" not in request.session:
+            return back("/cards")   # no sign-in in progress: leave the session as it is
         try:
             user, member_of = oidc.finish(request.session, dict(request.query_params))
         except SignInError as e:
-            log.warning("sign-in refused: %s", e)
+            log.warning("sign-in refused: %s", _one_line(str(e)))
             request.session.pop("user", None)
             return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
         request.session.clear()
         request.session["user"] = user
         request.session["groups"] = list(member_of[:MAX_GROUPS])
+        request.session["at"] = int(_now())
         return back("/cards")
 
     async def logout(request: Request) -> Response:
@@ -409,7 +458,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
               Route("/record", record), Route("/login", login), Route("/callback", callback),
               Route("/logout", logout, methods=["POST"]),
               Mount("/static", StaticFiles(directory=HERE / "static"), name="static")]
-    mw = [Middleware(_SecurityHeaders),
+    mw = [Middleware(TrustedHostMiddleware, allowed_hosts=hosts), Middleware(_SecurityHeaders),
           Middleware(SessionMiddleware, secret_key=secret, session_cookie="lpa_session", max_age=8 * 3600,
                      same_site="lax", https_only=https_only)]
     return Starlette(routes=routes, middleware=mw)

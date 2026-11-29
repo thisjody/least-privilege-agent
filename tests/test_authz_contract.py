@@ -106,6 +106,10 @@ def _port() -> int:
         return s.getsockname()[1]
 
 
+KEY = os.environ.get("OPENFGA_API_TOKEN") or "contract-test-preshared-key"
+AUTH = {"Authorization": f"Bearer {KEY}"}
+
+
 @pytest.fixture(scope="module")
 def fga_url():
     if os.environ.get("OPENFGA_URL"):
@@ -119,7 +123,10 @@ def fga_url():
     http, grpc = _port(), _port()
     proc = subprocess.Popen([str(binary), "run", "--datastore-engine", "memory", f"--http-addr=127.0.0.1:{http}",
                              f"--grpc-addr=127.0.0.1:{grpc}", "--playground-enabled=false", "--metrics-enabled=false"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            # the key goes in the environment, never on the command line
+                            env={**os.environ, "OPENFGA_AUTHN_METHOD": "preshared",
+                                 "OPENFGA_AUTHN_PRESHARED_KEYS": KEY})
     url = f"http://127.0.0.1:{http}"
     try:
         for _ in range(100):
@@ -152,12 +159,12 @@ def _key(t):
 
 @pytest.fixture(scope="module")
 def real(fga_url):
-    store_id = httpx.post(f"{fga_url}/stores", json={"name": "lpa-contract"}, timeout=10).json()["id"]
+    store_id = httpx.post(f"{fga_url}/stores", json={"name": "lpa-contract"}, headers=AUTH, timeout=10).json()["id"]
     r = httpx.post(f"{fga_url}/stores/{store_id}/authorization-models", content=_model_json(),
-                   headers={"content-type": "application/json"}, timeout=10)
+                   headers={"content-type": "application/json", **AUTH}, timeout=10)
     r.raise_for_status()
     model_id = r.json()["authorization_model_id"]
-    w = httpx.post(f"{fga_url}/stores/{store_id}/write", timeout=10,
+    w = httpx.post(f"{fga_url}/stores/{store_id}/write", timeout=10, headers=AUTH,
                    json={"writes": {"tuple_keys": [_key(t) for t in TUPLES]}, "authorization_model_id": model_id})
     w.raise_for_status()
     return fga_url, store_id, model_id
@@ -172,7 +179,30 @@ def test_local(case):
 @pytest.mark.parametrize("case", CASES, ids=[f"{c[0]}-{c[1]}-{c[2]}-{c[3]}" for c in CASES])
 def test_openfga(real, case):
     u, a, t, r, want = case
-    assert OpenFGAAuthorizer(*real, people=PEOPLE).check(u, a, t, r).allowed is want
+    assert OpenFGAAuthorizer(*real, people=PEOPLE, token=KEY).check(u, a, t, r).allowed is want
+
+
+def test_openfga_without_its_key_is_a_deny(real):
+    """The server needs its preshared key; a call without it (or with a wrong one) is refused, and that's a no."""
+    allowed = [c for c in CASES if c[4]]
+    assert allowed
+    u, a, t, r, _ = allowed[0]
+    assert OpenFGAAuthorizer(*real, people=PEOPLE, token=KEY).check(u, a, t, r).allowed is True
+    for bad in (None, "wrong-key"):
+        assert OpenFGAAuthorizer(*real, people=PEOPLE, token=bad).check(u, a, t, r).allowed is False
+
+
+def test_the_key_file_must_be_private(tmp_path, monkeypatch):
+    from lpa.policy.authz import openfga_token
+    f = tmp_path / "k"
+    f.write_text("s3cret\n")
+    monkeypatch.delenv("OPENFGA_API_TOKEN", raising=False)
+    monkeypatch.setenv("OPENFGA_API_TOKEN_FILE", str(f))
+    f.chmod(0o644)
+    with pytest.raises(RuntimeError, match="owner only"):
+        openfga_token()
+    f.chmod(0o600)
+    assert openfga_token() == "s3cret"
 
 
 @pytest.mark.parametrize("bad", BAD_TUPLES)
@@ -180,7 +210,7 @@ def test_both_refuse_tuples_the_model_does_not_allow(real, bad):
     url, store_id, model_id = real
     with pytest.raises(ValueError):
         LocalAuthorizer([bad])
-    w = httpx.post(f"{url}/stores/{store_id}/write", timeout=10,
+    w = httpx.post(f"{url}/stores/{store_id}/write", timeout=10, headers=AUTH,
                    json={"writes": {"tuple_keys": [_key(bad)]}, "authorization_model_id": model_id})
     assert w.status_code == 400
 
@@ -188,22 +218,22 @@ def test_both_refuse_tuples_the_model_does_not_allow(real, bad):
 def test_revoke_counts_at_once(real):
     url, store_id, model_id = real
     t = ("user:dave", "can_call", "tool:list_grants")
-    a = OpenFGAAuthorizer(url, store_id, model_id)
+    a = OpenFGAAuthorizer(url, store_id, model_id, token=KEY)
     for body in ({"writes": {"tuple_keys": [_key(t), _key(("agent:lpa-agent2", "can_call", "tool:list_grants"))]}},
                  None, {"deletes": {"tuple_keys": [_key(t)]}}):
         if body is None:
             assert a.check("dave", "lpa-agent2", "list_grants", None).allowed is True
             continue
         httpx.post(f"{url}/stores/{store_id}/write", json={**body, "authorization_model_id": model_id},
-                   timeout=10).raise_for_status()
+                   headers=AUTH, timeout=10).raise_for_status()
     assert a.check("dave", "lpa-agent2", "list_grants", None).allowed is False
 
 
 def test_openfga_fails_closed(real):
     url, store_id, model_id = real
-    assert OpenFGAAuthorizer(url, store_id, "01HXXXXXXXXXXXXXXXXXXXXXXX").check("alice", "lpa-agent", "list_grants",
+    assert OpenFGAAuthorizer(url, store_id, "01HXXXXXXXXXXXXXXXXXXXXXXX", token=KEY).check("alice", "lpa-agent", "list_grants",
                                                                                None).allowed is False
-    assert OpenFGAAuthorizer(f"http://127.0.0.1:{_port()}", store_id, model_id).check(
+    assert OpenFGAAuthorizer(f"http://127.0.0.1:{_port()}", store_id, model_id, token=KEY).check(
         "alice", "lpa-agent", "list_grants", None).allowed is False
 
 

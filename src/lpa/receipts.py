@@ -153,6 +153,18 @@ class Chain:
         with self.eng.connect() as c:
             return [json.loads(d) for d in c.execute(select(store.receipts.c.doc).order_by(store.receipts.c.seq)).scalars()]
 
+    def since(self, seq: int) -> list[dict[str, Any]]:
+        """The receipts from ``seq`` on, in order."""
+        with self.eng.connect() as c:
+            return [json.loads(d) for d in c.execute(select(store.receipts.c.doc).where(store.receipts.c.seq >= seq)
+                                                     .order_by(store.receipts.c.seq)).scalars()]
+
+    def latest(self, n: int) -> list[dict[str, Any]]:
+        """The last ``n`` receipts, newest first."""
+        with self.eng.connect() as c:
+            return [json.loads(d) for d in c.execute(select(store.receipts.c.doc)
+                                                     .order_by(store.receipts.c.seq.desc()).limit(n)).scalars()]
+
     def count(self) -> int:
         with self.eng.connect() as c:
             return c.execute(select(func.count()).select_from(store.receipts)).scalar() or 0
@@ -165,13 +177,14 @@ def load_public_key(pem: bytes) -> Ed25519PublicKey:
     return pk
 
 
-def verify(receipts: list[dict[str, Any]], pk: Ed25519PublicKey) -> list[str]:
+def verify(receipts: list[dict[str, Any]], pk: Ed25519PublicKey, *, start: int = 0,
+           prev: str | None = None) -> list[str]:
     """Every problem with a chain, in order. Empty means it verifies: ids match bodies, every signature is good,
-    seq runs 0..n-1 with no gap, and each prev is the id before it."""
+    seq runs 0..n-1 with no gap, and each prev is the id before it. With ``start`` and ``prev`` it checks a later
+    stretch of the chain: the receipts from seq ``start`` on, the first linking to ``prev``."""
     problems: list[str] = []
     kid = key_id(pk)
-    prev = None
-    for i, r in enumerate(receipts):
+    for i, r in enumerate(receipts, start):
         body = r.get("body")
         if not isinstance(body, dict):
             problems.append(f"#{i}: no body")

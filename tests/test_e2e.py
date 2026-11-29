@@ -65,7 +65,7 @@ def test_demo_path(world, monkeypatch):
         approver = store.get_template(c, card.key.permset).approver
     monkeypatch.setenv("LPA_DEV_USER", approver)
     from lpa.web.app import create_app
-    web = TestClient(create_app(eng, chain, org, today=TODAY))
+    web = TestClient(create_app(eng, chain, org, today=TODAY), base_url="http://localhost")
     page = web.get("/cards")
     assert page.status_code == 200 and "History:" in page.text
     csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)

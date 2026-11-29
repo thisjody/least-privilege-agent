@@ -213,9 +213,11 @@ def reconcile(db, org):
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8000, show_default=True)
 def serve(db, today, org, host, port):
-    """Run the dashboard."""
+    """Run the dashboard. With LPA_DEV_USER (no sign-in) it serves only this machine."""
     import uvicorn
     from lpa.web.app import create_app
+    if os.environ.get("LPA_DEV_USER", "").strip() and host not in ("127.0.0.1", "localhost"):
+        raise click.ClickException("LPA_DEV_USER skips sign-in, so the dashboard serves only 127.0.0.1 or localhost.")
     eng, chain = _ctx(db)
     uvicorn.run(create_app(eng, chain, _adapter(eng, org), today=_today(today)), host=host, port=port)
 

@@ -3,8 +3,12 @@
 # on 127.0.0.1:8080 with a sqlite datastore, so a restart keeps the store. Loads model.fga and syncs the store's
 # tuples to TUPLES (the file `lpa policy-init` writes): adds what is missing, deletes what is no longer there.
 #   scripts/live_openfga.sh TUPLES [DATA_DIR]        (default DATA_DIR ~/.local/share/lpa-openfga)
-# Safe to re-run: reuses a running server, the store named "lpa" and the model if it is unchanged.
-# Prints the exports for `lpa hooks`: OPENFGA_URL, OPENFGA_STORE_ID, OPENFGA_MODEL_ID. Linux only (the release is).
+# The server requires a preshared key (DATA_DIR/api.key, 0600, made on first run; passed to OpenFGA in its
+# environment, never on a command line). Safe to re-run: reuses the server only if it is the one this script
+# started (its pid file owns the port) and it refuses calls without the key; reuses the store named "lpa" and the
+# model if it is unchanged.
+# Prints the exports for `lpa hooks`: OPENFGA_URL, OPENFGA_STORE_ID, OPENFGA_MODEL_ID, OPENFGA_API_TOKEN_FILE.
+# Linux only (the release is).
 set -euo pipefail
 tuples=$(realpath "${1:?usage: live_openfga.sh TUPLES [DATA_DIR]}")
 data=${2:-$HOME/.local/share/lpa-openfga}; cache=$HOME/.cache/lpa-openfga
@@ -36,27 +40,45 @@ fetch() {   # name -> path of the checked binary (the same cache file names the 
 }
 openfga=$(fetch openfga); fga=$(fetch fga)
 
+keyfile=$data/api.key
+if [ ! -s "$keyfile" ]; then (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$keyfile"); fi
+chmod 600 "$keyfile"
+
 healthy() { curl -fs --max-time 2 "$url/healthz" >/dev/null 2>&1; }
+ours() {   # the listener on the port is the process this script started, and it refuses calls without the key
+  local pid owner code
+  pid=$(cat "$data/openfga.pid" 2>/dev/null) || return 1
+  owner=$(ss -ltnpH "sport = :$port" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+  [ -n "$pid" ] && [ "$owner" = "$pid" ] || return 1
+  code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$url/stores")
+  [ "$code" = 401 ]
+}
+if healthy && ! ours; then
+  echo "something else is answering on $url (not the OpenFGA this script started with its key); stop it first" >&2
+  exit 1
+fi
 if ! healthy; then
   db="file:$data/openfga.db"
   "$openfga" migrate --datastore-engine sqlite --datastore-uri "$db" >"$data/migrate.log" 2>&1
-  setsid nohup "$openfga" run --datastore-engine sqlite --datastore-uri "$db" --http-addr "127.0.0.1:$port" \
+  OPENFGA_AUTHN_METHOD=preshared OPENFGA_AUTHN_PRESHARED_KEYS=$(cat "$keyfile") setsid nohup "$openfga" run --datastore-engine sqlite --datastore-uri "$db" --http-addr "127.0.0.1:$port" \
     --grpc-addr "127.0.0.1:$((port + 1))" --playground-enabled=false --metrics-enabled=false \
     >"$data/openfga.log" 2>&1 </dev/null &
   echo $! >"$data/openfga.pid"
   for _ in $(seq 50); do healthy && break; sleep 0.2; done
   healthy || { echo "openfga did not become healthy; see $data/openfga.log" >&2; exit 1; }
+  ours || { echo "openfga started but does not require its key; see $data/openfga.log" >&2; exit 1; }
 fi
 
 "$fga" model transform --file "$model" --input-format fga >"$data/model.json"
 # store, model and tuples, by the HTTP API (python3 -I: stdlib only, nothing from this directory)
-python3 -I - "$url" "$data/model.json" "$tuples" <<'EOF'
+python3 -I - "$url" "$data/model.json" "$tuples" "$keyfile" <<'EOF'
 import hashlib, json, os, sys, urllib.request
-url, model_path, tuples_path = sys.argv[1:4]
+url, model_path, tuples_path, keyfile = sys.argv[1:5]
+auth = "Bearer " + open(keyfile).read().strip()
 
 def call(method, path, body=None):
     req = urllib.request.Request(url + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
+                                 headers={"content-type": "application/json", "authorization": auth})
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read() or b"{}")
 
@@ -98,5 +120,6 @@ for i in range(0, len(add), 100):
     call("POST", f"/stores/{store}/write", {"writes": {"tuple_keys": [key(t) for t in add[i:i + 100]]},
                                              "authorization_model_id": model})
 print(f"# openfga: store lpa, {len(rows)} tuples ({len(add)} added, {len(drop)} removed)", file=sys.stderr)
-print(f"export OPENFGA_URL={url}\nexport OPENFGA_STORE_ID={store}\nexport OPENFGA_MODEL_ID={model}")
+print(f"export OPENFGA_URL={url}\nexport OPENFGA_STORE_ID={store}\nexport OPENFGA_MODEL_ID={model}\n"
+      f"export OPENFGA_API_TOKEN_FILE={keyfile}")
 EOF

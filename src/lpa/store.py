@@ -13,7 +13,7 @@ from typing import Any
 
 from sqlalchemy import (Boolean, Column, Date, Float, Integer, MetaData, String, Table, Text, UniqueConstraint,
                         create_engine, event, insert, select, text)
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, Engine, make_url
 
 from lpa.models import Grant, Proposal, Template, User
 
@@ -107,8 +107,25 @@ def default_url() -> str:
     return os.environ.get("LPA_DB", "sqlite:///lpa.db")
 
 
+def _private_sqlite_file(url: str) -> None:
+    """The SQLite file holds every person's access and sign-in history: create it readable by its owner only (SQLite
+    gives its -wal and -shm files the same mode), and tighten one that already exists."""
+    path = make_url(url).database
+    if not path or path == ":memory:" or path.startswith("file:"):
+        return
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
+    for p in (path, f"{path}-wal", f"{path}-shm"):
+        if os.path.exists(p) and os.stat(p).st_mode & 0o077:
+            os.chmod(p, 0o600)
+
+
 def connect(url: str | None = None) -> Engine:
     url = url or default_url()
+    if url.startswith("sqlite"):
+        _private_sqlite_file(url)
     eng = create_engine(url, future=True)
     if url.startswith("sqlite"):
         @event.listens_for(eng, "connect")

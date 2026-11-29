@@ -141,9 +141,10 @@ class OpenFGAAuthorizer:
     odd answer is a deny. All of one call's checks share one ``timeout`` budget."""
 
     def __init__(self, url: str, store_id: str, model_id: str, *, people: PersonSource | None = None,
-                 timeout: float = POLICY_TIMEOUT, client: httpx.Client | None = None):
+                 token: str | None = None, timeout: float = POLICY_TIMEOUT, client: httpx.Client | None = None):
         self._url = f"{url.rstrip('/')}/stores/{store_id}/check"
         self._model = model_id
+        self._auth = {"Authorization": f"Bearer {token}"} if token else {}   # OpenFGA's preshared key
         self._people = people
         self._timeout = timeout
         self._http = client or httpx.Client(trust_env=False)   # no proxy from the environment
@@ -152,7 +153,7 @@ class OpenFGAAuthorizer:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("no time left to ask OpenFGA")
-        resp = self._http.post(self._url, timeout=left,
+        resp = self._http.post(self._url, timeout=left, headers=self._auth,
                                json={"tuple_key": {"user": u, "relation": r, "object": o},
                                      "authorization_model_id": self._model,
                                      "consistency": "HIGHER_CONSISTENCY"})   # a revoke counts at once
@@ -291,15 +292,28 @@ def people_from_env(eng: Engine | None = None) -> PersonSource:
     raise RuntimeError("LPA_ORG must be fake or okta")
 
 
+def openfga_token() -> str | None:
+    """OpenFGA's preshared key: OPENFGA_API_TOKEN, or the file OPENFGA_API_TOKEN_FILE names (which must be readable
+    by its owner only, like the signing key)."""
+    tok = os.environ.get("OPENFGA_API_TOKEN", "").strip()
+    path = os.environ.get("OPENFGA_API_TOKEN_FILE", "").strip()
+    if tok or not path:
+        return tok or None
+    if os.stat(path).st_mode & 0o077:
+        raise RuntimeError(f"{path} must be readable by its owner only (chmod 600)")
+    with open(path) as f:
+        return f.read().strip() or None
+
+
 def from_env(eng: Engine | None = None) -> Authorizer:
-    """The agent's side from OPENFGA_URL + OPENFGA_STORE_ID + OPENFGA_MODEL_ID, or a tuples file at LPA_TUPLES (neither
+    """The agent's side from OPENFGA_URL + OPENFGA_STORE_ID + OPENFGA_MODEL_ID (+ its key, ``openfga_token``), or a tuples file at LPA_TUPLES (neither
     is an error); the person's side from ``people_from_env``."""
     url = os.environ.get("OPENFGA_URL")
     if url:
         store_id, model_id = os.environ.get("OPENFGA_STORE_ID"), os.environ.get("OPENFGA_MODEL_ID")
         if not store_id or not model_id:
             raise RuntimeError("OPENFGA_URL is set, so OPENFGA_STORE_ID and OPENFGA_MODEL_ID must be too")
-        return OpenFGAAuthorizer(url, store_id, model_id, people=people_from_env(eng))
+        return OpenFGAAuthorizer(url, store_id, model_id, people=people_from_env(eng), token=openfga_token())
     path = os.environ.get("LPA_TUPLES")
     if path:
         return LocalAuthorizer.from_file(path, people_from_env(eng))

@@ -93,7 +93,7 @@ def as_user(world, monkeypatch):
         for v in ("OKTA_ORG_URL", "LPA_SESSION_SECRET"):
             monkeypatch.delenv(v, raising=False)
         eng, chain = world
-        return TestClient(create_app(eng, chain, adapter=object(), today=TODAY))
+        return TestClient(create_app(eng, chain, adapter=object(), today=TODAY), base_url="http://localhost")
     return make
 
 
@@ -371,3 +371,67 @@ def test_a_provisioning_card_warns_that_undo_cant_restore_the_account(world, as_
     cards = as_user("alice").get("/cards").text
     assert "undo can&#39;t restore its data" in card_html(cards, "github")
     assert "undo can&#39;t restore" not in card_html(cards, "jira")
+
+
+def test_dev_mode_answers_only_on_this_machines_names(as_user, fake_apply):
+    """With no sign-in, a page on another host name that resolves here (DNS rebinding) must not reach the dashboard."""
+    cl = as_user("alice")
+    assert cl.get("/cards").status_code == 200
+    assert cl.get("http://127.0.0.1/cards").status_code == 200
+    assert cl.get("http://evil.test/cards").status_code == 400
+
+
+def test_dev_mode_refuses_to_serve_beyond_this_machine(monkeypatch):
+    from click.testing import CliRunner
+    from lpa.cli import main
+    monkeypatch.setenv("LPA_DEV_USER", "alice")
+    r = CliRunner().invoke(main, ["serve", "--host", "0.0.0.0"])
+    assert r.exit_code != 0 and "only 127.0.0.1" in r.output
+
+
+def _tamper(eng, seq):
+    with eng.begin() as c:
+        doc = json.loads(c.execute(select(store.receipts.c.doc).where(store.receipts.c.seq == seq)).scalar())
+        doc["body"]["subject"] = "quietly-changed"
+        c.execute(update(store.receipts).where(store.receipts.c.seq == seq).values(doc=json.dumps(doc)))
+
+
+def _record_client(world, as_user, monkeypatch):
+    from lpa.web import app as app_mod
+    clock = [1_000_000.0]
+    monkeypatch.setattr(app_mod, "_now", lambda: clock[0])
+    full = []
+    real_all = Chain.all
+    monkeypatch.setattr(Chain, "all", lambda self: full.append(1) or real_all(self))
+    return as_user("alice"), clock, full
+
+
+def _add(chain, k):
+    for i in range(k):
+        chain.append("decide", actor={"user": "system", "agent": "lpa"}, subject=f"c{i}", data={})
+
+
+def test_the_record_page_reads_only_new_receipts_between_full_checks(world, as_user, fake_apply, monkeypatch):
+    """One signed-in user reloading /record must not re-check the whole record each time, yet every new receipt is
+    checked on the next visit: a changed one is caught at once."""
+    eng, chain = world
+    cl, clock, full = _record_client(world, as_user, monkeypatch)
+    assert "are signed and in order" in cl.get("/record").text and len(full) == 1
+    _add(chain, 3)
+    for _ in range(5):
+        assert f"all {chain.count()} records are signed and in order" in cl.get("/record").text
+    assert len(full) == 1                                   # only the new receipts were read
+    _add(chain, 2)
+    _tamper(eng, chain.count() - 1)                         # changed before any visit checked it
+    assert "Check failed" in cl.get("/record").text and len(full) == 1
+
+
+def test_the_whole_record_is_checked_again_each_minute(world, as_user, fake_apply, monkeypatch):
+    """A receipt changed after it was checked is caught by the next full check, at most a minute later."""
+    eng, chain = world
+    cl, clock, full = _record_client(world, as_user, monkeypatch)
+    _add(chain, 3)
+    assert "are signed and in order" in cl.get("/record").text
+    _tamper(eng, 1)
+    clock[0] += 61
+    assert "Check failed" in cl.get("/record").text and len(full) == 2
