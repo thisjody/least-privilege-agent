@@ -143,10 +143,10 @@ def test_usage_from_the_log_joins_and_the_rules_see_each_reason(eng, chain):
         f"okta:{A1}:00u3": "contractor_ended",     # contractor, account suspended
         f"okta:{A1}:00u4": "inactive_user",        # deactivated
         f"okta:{A1}:00u6": "unused",               # staged: on, so only if unused
-        f"okta:{A1}:00u7:group": "unused",         # through a group: proposed, never changed by the adapter
         f"okta:{A2}:00u8": "unused",
         f"okta:{A2}:00u1": "unused",               # used A1, not A2
-    }                                              # 00u1 on A1 used it; 00u5's grant is younger than the window
+    }                                              # 00u1 on A1 used it; 00u5's grant is younger than the window;
+    #                                                00u7 holds A1 only through a group, so it is never proposed
 
 
 # ---- re-running ------------------------------------------------------------------------------------------------

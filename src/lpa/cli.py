@@ -280,6 +280,39 @@ def worker(host, port):
     uvicorn.run(app, host=host, port=port, lifespan="on")
 
 
+@main.command()
+@db_opt
+@click.argument("permset")
+@click.option("--approver", required=True, help="An Okta login, or group:<name> for anyone in that Okta group.")
+@click.option("--auto/--ask-first", default=False, show_default=True,
+              help="Whether a class may go without asking when its history allows.")
+@click.option("--threshold", type=click.FloatRange(0, 100), default=0.0, show_default=True,
+              help="At most this percent of past cases may have broken for a class to go automatically.")
+@click.option("--ceiling", type=click.Choice(["LOW", "MED"]), default="LOW", show_default=True,
+              help="The highest risk that may go automatically (HIGH never does).")
+@click.option("--daily-cap", type=click.IntRange(0), default=500, show_default=True,
+              help="At most this many automatic removals a day for this permission set.")
+def template(db, permset, approver, auto, threshold, ceiling, daily_cap):
+    """Create or change one permission set's template (who approves, and when a class may go without asking).
+    Written to the record like a change made in the dashboard."""
+    from lpa.models import Template, to_dict
+    approver = approver.strip()
+    if not permset.strip() or not approver or approver == "group:":
+        raise click.ClickException("name the permission set and its approver")
+    eng, chain = _ctx(db)
+    new = Template(permset=permset, approver=approver, auto=auto, threshold=round(threshold / 100, 6),
+                   ceiling=ceiling, daily_cap=daily_cap)
+    with store.tx(eng) as c:
+        old = store.get_template(c, permset)
+        if old == new:
+            click.echo(f"{permset}: unchanged")
+            return
+        store.put_template(c, new)
+        chain.append("template_edit", actor={"user": os.environ.get("USER", "cli"), "agent": "cli"}, subject=permset,
+                     data={"before": to_dict(old) if old else None, "after": to_dict(new)}, conn=c)
+    click.echo(f"{permset}: {'changed' if old else 'created'}; the change is in the record")
+
+
 @main.command("export")
 @db_opt
 @click.argument("out", type=click.Path(dir_okay=False))

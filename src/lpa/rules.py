@@ -44,7 +44,8 @@ def candidates(c: Connection, *, today: date, app: str | None = None, permset: s
                window_days: int = 90) -> list[Proposal]:
     g, u = store.grants, store.users
     q = (select(g.c.id, g.c.user, g.c.app, g.c.granted_on, u.c.kind, u.c.active)
-         .join(u, u.c.id == g.c.user).where(g.c.present.is_(True)).order_by(g.c.id))
+         .join(u, u.c.id == g.c.user).where(g.c.present.is_(True), g.c.via == "DIRECT").order_by(g.c.id))
+    # access held through a group isn't removed by unassigning the person, so it is never proposed
     if app is not None:
         q = q.where(g.c.app == app)
     if permset is not None:

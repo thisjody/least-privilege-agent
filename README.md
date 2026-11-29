@@ -78,9 +78,12 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
 - **Okta:** set `OKTA_ORG_URL` and `OKTA_APPS` (a comma list of app ids) and a credential (below), then, in this order:
   1. `lpa import-okta` loads who is assigned to each app, directly or through a group, and who those people are.
   2. `lpa import-okta-log <archive>` once, then `lpa collect-okta-log` daily, load the sign-in history (below).
-  3. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
+  3. `lpa template <permission set> --approver <login or group:name>` once per permission set (the app user
+     profile's `role` names it), so its cards have an approver. It asks first until you add `--auto` with a `--threshold`;
+     the dashboard edits it after that.
+  4. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
      `lpa policy-init --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
-  4. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
+  5. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
 - **What `import-okta` loads.** People and apps are keyed by Okta id, so sign-ins join to them. Run it again before
   each propose. A run that finds nothing new writes nothing. An assignment Okta no longer has is marked removed, never
   deleted. Any Okta error stops it before it writes anything. From each person it reads:
@@ -92,9 +95,9 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   - **No contract end date.** Okta has none, so a contractor counts as ended only once their account is off. A
     contractor whose end date passed but whose account is still on is proposed only if unused.
   - **When each assignment was made**: an assignment younger than 90 days is never called unused.
-  - **Through a group:** loaded and proposed like the rest, marked "by group", with no group named (Okta's
-    assignment doesn't say which). They are never removed here: applying one records a refusal
-    ("not found as a direct grant; nothing to remove"). Take the person out of the group in Okta instead.
+  - **Through a group:** loaded, marked "by group", with no group named (Okta's assignment doesn't say which), and
+    never proposed: unassigning the person wouldn't remove access the group gives. Take the person out of the group
+    in Okta instead.
 - **Okta credentials and apps.**
   - **Sign in as an OAuth service app** (preferred): an API service app with client credentials and `private_key_jwt`, granted only `okta.apps.manage`, `okta.logs.read` and `okta.users.read`, with the `APP_ADMIN` role scoped to the apps it may change. Set `OKTA_SERVICE_CLIENT_ID` and `OKTA_PRIVATE_KEY` (PEM text, or a path to it). `scripts/okta_fixtures.py --service-app` sets one up in a test org.
   - Or set `OKTA_API_TOKEN`. An API token carries every right of the admin who made it, so use it only to bootstrap.
