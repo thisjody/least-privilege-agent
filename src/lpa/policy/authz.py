@@ -44,7 +44,7 @@ SHAPES = frozenset({("user", "can_call", "tool"), ("agent", "can_call", "tool"),
 
 # Each side's time budget, in seconds, for one call: no request starts once it is spent, and each request's timeouts
 # (httpx's connect, read, write and pool, each) are set to what is left of it. Not a hard wall clock: sized so a
-# normal check stays well inside Arcade's 5 s hook timeout, and a slow one fails closed.
+# normal check takes milliseconds, and a slow one fails closed.
 POLICY_TIMEOUT = 2.0
 ORG_TIMEOUT = 2.0
 

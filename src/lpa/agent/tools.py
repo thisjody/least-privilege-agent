@@ -2,16 +2,14 @@
 
 There is NO apply tool. Removing access happens only in lpa.apply, after a template or a named approver clears it.
 Every tool call goes through ``gateway.core.gate_call`` first (policy check + signed receipt), whether it comes from
-the runner with --direct (agent/run.py), ``propose_all``, or the tool server Arcade calls (``lpa worker``, below), where
-Arcade has already asked our hooks. ``python -m lpa.agent.tools`` serves the same tools over stdio, for local use.
+the agent runner (agent/run.py) or ``propose_all``.
 """
 import hashlib
 import json
-import os
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Annotated, Any
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
@@ -164,77 +162,3 @@ def propose_all(eng: Engine, chain: Chain, *, user: str, today: date,
             out["classes"] += 1
             out["proposed"] += r["grants"]
     return out
-
-
-# ---- arcade-mcp server (the `agent` extra). Configured from env: LPA_DB, LPA_KEY, and the policy (from_env). ----
-
-_live: dict[str, Any] = {}
-
-
-def _env_ctx(user: str) -> Ctx:
-    if not _live:
-        from lpa.receipts import Signer
-        eng = store.connect()
-        _live.update(eng=eng, chain=Chain(eng, Signer.load_or_create(os.environ.get("LPA_KEY", "lpa_key.pem"))),
-                     authz=from_env(eng))
-    return Ctx(_live["eng"], _live["chain"], _live["authz"], user, date.today())
-
-
-def build_mcp_app():  # noqa: ANN201 - arcade_mcp_server is optional
-    from arcade_mcp_server import Context, MCPApp
-
-    mcp = MCPApp(name="lpa", version="0.1.0",
-                 instructions="Read access summaries and propose removing access nobody uses. Nothing here removes access.")
-    App = Annotated[str, "The app, by name"]
-
-    @mcp.tool
-    def list_grants(context: Context, app: App) -> dict:
-        """Grants that exist now for one app, counted by permission set and privilege."""
-        return call(_env_ctx(context.user_id or ""), "list_grants", app=app)
-
-    @mcp.tool
-    def usage_summary(context: Context, app: App) -> dict:
-        """How many people hold access to one app and how many used it in the last 90 days."""
-        return call(_env_ctx(context.user_id or ""), "usage_summary", app=app)
-
-    @mcp.tool
-    def list_groups(context: Context, app: App) -> dict:
-        """Proposals for one app grouped by permission set and reason, with their route and state."""
-        return call(_env_ctx(context.user_id or ""), "list_groups", app=app)
-
-    @mcp.tool
-    def propose_cut(context: Context, app: App, permset: Annotated[str, "The permission set"],
-                    reason: Annotated[str, "unused, inactive_user or contractor_ended"]) -> dict:
-        """Propose removing one class of unused access, with its evidence. A person still decides."""
-        return call(_env_ctx(context.user_id or ""), "propose_cut", app=app, permset=permset, reason=reason)
-
-    return mcp
-
-
-def worker_app():  # noqa: ANN201
-    """The tool server Arcade calls (``lpa worker``): only the ``/worker/*`` routes, which check the JWT Arcade signs
-    with ARCADE_WORKER_SECRET. arcade-mcp-server 1.34.0 always mounts a plain ``/mcp`` route beside them with no
-    sign-in (and ``/docs``); it has no setting to turn that off, so every path outside ``/worker/`` answers 404 here."""
-    from arcade_mcp_server.worker import create_arcade_mcp
-
-    if not os.environ.get("ARCADE_WORKER_SECRET"):
-        raise RuntimeError("ARCADE_WORKER_SECRET is not set; without it the tool server would answer anyone")
-    mcp = build_mcp_app()
-    inner = create_arcade_mcp(catalog=mcp._catalog, mcp_settings=mcp._mcp_settings)   # what mcp.run(http) builds
-    if not any(getattr(r, "path", "").startswith("/worker/") for r in inner.routes):
-        raise RuntimeError("the worker routes did not load, so the tool server will not start")
-
-    async def only_worker(scope, receive, send):  # noqa: ANN001, ANN202
-        if scope["type"] == "lifespan" or (scope["type"] == "http" and scope["path"].startswith("/worker/")):
-            return await inner(scope, receive, send)
-        if scope["type"] == "http":
-            from starlette.responses import JSONResponse
-            return await JSONResponse({"error": "not found"}, status_code=404)(scope, receive, send)
-        # anything else (a websocket) is closed unanswered
-        await send({"type": "websocket.close", "code": 1008})
-
-    return only_worker
-
-
-if __name__ == "__main__":
-    build_mcp_app().run()

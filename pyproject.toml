@@ -21,8 +21,8 @@ dependencies = [
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]
 web = ["pyjwt[crypto]>=2.8"]   # Okta ID token checks
-agent = ["claude-agent-sdk==0.2.189", "arcade-mcp-server==1.34.0"]
-dev = ["pytest>=8", "hypothesis>=6.100", "pytest-timeout>=2.3", "jsonschema>=4.20", "pyyaml>=6.0"]
+agent = ["claude-agent-sdk==0.2.189"]
+dev = ["pytest>=8", "hypothesis>=6.100", "pytest-timeout>=2.3"]
 
 [project.scripts]
 lpa = "lpa.cli:main"
@@ -37,4 +37,4 @@ packages = ["src/lpa"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 120
-markers = ["live: needs a real Okta / OpenFGA / Arcade (skipped unless the env says so)"]
+markers = ["live: needs a real Okta / OpenFGA (skipped unless the env says so)"]

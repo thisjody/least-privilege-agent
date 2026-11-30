@@ -7,7 +7,7 @@
 # environment, never on a command line). Safe to re-run: reuses the server only if it is the one this script
 # started (its pid file owns the port) and it refuses calls without the key; reuses the store named "lpa" and the
 # model if it is unchanged.
-# Prints the exports for `lpa hooks`: OPENFGA_URL, OPENFGA_STORE_ID, OPENFGA_MODEL_ID, OPENFGA_API_TOKEN_FILE.
+# Prints the exports for the lpa commands: OPENFGA_URL, OPENFGA_STORE_ID, OPENFGA_MODEL_ID, OPENFGA_API_TOKEN_FILE.
 # Linux only (the release is).
 set -euo pipefail
 tuples=$(realpath "${1:?usage: live_openfga.sh TUPLES [DATA_DIR]}")

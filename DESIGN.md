@@ -33,11 +33,10 @@ src/lpa/
   adapters/base.py, fake.py, okta.py   remove/restore one grant        [part A: apply]
   apply.py       run_auto, approve, undo, reconcile                   [part A]
   policy/model.fga, policy/authz.py   OpenFGA model + Authorizer       [part G: gateway+agent]
-  gateway/hooks.py   Arcade Contextual Access webhook server (/access /pre /post /health) [part G]
-  gateway/core.py    gate_call(): the one function both the hooks and the in-repo test path call [part G]
-  agent/tools.py, agent/run.py   arcade-mcp tools + Claude Agent SDK runner [part G]
+  gateway/core.py    gate_call(): the one function every agent tool call passes [part G]
+  agent/tools.py, agent/run.py   the four tools + Claude Agent SDK runner [part G]
   web/app.py, web/templates/     server-rendered dashboard            [part W: dashboard]
-  cli.py         lpa seed | import-okta | propose | decide | auto | serve | hooks | worker | verify | reconcile [integration, Er]
+  cli.py         lpa seed | import-okta | propose | decide | auto | serve | verify | reconcile [integration, Er]
 ```
 
 ## Contracts (code against these exactly; don't change one without telling Er)
@@ -93,21 +92,16 @@ src/lpa/
 
 ### Part G: policy, gateway and agent
 - `policy/model.fga` is one OpenFGA model (DSL) for the agent's side only: `user:<id> can_call tool:<name>` (the person lets the agent call it: the leash, which only this system records), `agent:<id> can_call tool:<name>` and `agent:<id> reader app:<name>` (the agent's own permission set). A person's own app access is never a tuple.
-- `policy.authz.PersonSource` (Protocol): `may_use(user, app) -> bool`, raising on any error. `OktaPeople` asks Okta live (one GET of the app user; a login is looked up to its id first; no retries, a 2 s budget for those requests; Okta app ids only. Getting a fresh OAuth token, about once an hour, is outside that budget; a slow refresh is still a no, because the hook times out); `StorePeople(eng)` asks the fake org (a present grant on the app). `LPA_ORG=okta|fake` picks one.
+- `policy.authz.PersonSource` (Protocol): `may_use(user, app) -> bool`, raising on any error. `OktaPeople` asks Okta live (one GET of the app user; a login is looked up to its id first; no retries, a 2 s budget for those requests; Okta app ids only. Getting a fresh OAuth token, about once an hour, is outside that budget: a slow refresh can hold that call for up to the adapter's 15 s timeout, and one that fails is a no); `StorePeople(eng)` asks the fake org (a present grant on the app). `LPA_ORG=okta|fake` picks one.
 - Check order: person can_call tool, agent can_call tool, agent reader app (OpenFGA), then the person's app access (the org). The org is asked last, and only for a call that names an app.
 - `policy.authz.Authorizer` (Protocol): `check(user, agent, tool, resource) -> Decision(allowed: bool, reason: str)`.
   - `OpenFGAAuthorizer(url, store_id, model_id, people=...)` makes HTTP Checks sharing one 2 s budget. Any error or timeout, on either side, returns deny.
   - `LocalAuthorizer(tuples, people=...)` evaluates the same model's relations in-process (faithful fake). A contract test runs the same cases against both when `OPENFGA_URL` is set; on lid, run the real `openfga` binary.
-- `gateway.core.gate_call(authz, chain, *, user, agent, tool, resource, args) -> Decision` writes a `call` receipt (allowed or denied) before returning. If the receipt can't be written, it denies. `filter_tools(authz, user, agent, tools) -> list` backs `tools/list` filtering.
-- `gateway.hooks` is a Starlette app implementing Arcade Contextual Access webhooks per `ArcadeAI/schemas logic_extensions/http/1.0/schema.yaml` (fetch and pin it).
-  - Routes: `/access` (tool visibility, filtered by authz), `/pre` (deny or allow the call via gate_call), `/post` (seal: a `call` receipt for the result), `/health`.
-  - Auth is a Bearer token from `LPA_HOOK_TOKEN`, compared in constant time.
-  - Any exception means deny.
-- `agent/tools.py` defines four arcade-mcp tools: `list_grants`, `usage_summary`, `list_groups` (read only, class-level summaries), and `propose_cut(app, permset, reason)`.
+- `gateway.core.gate_call(authz, chain, *, user, agent, tool, resource, args) -> Decision` writes a `call` receipt (allowed or denied) before returning. If the receipt can't be written, it denies.
+- `agent/tools.py` defines four tools: `list_grants`, `usage_summary`, `list_groups` (read only, class-level summaries), and `propose_cut(app, permset, reason)`.
   - `propose_cut` writes proposals by calling `rules.candidates` for that class and stores them, with one `propose` receipt per class (subject = class id, data = grant count + evidence summary).
   - There is NO apply tool.
-- `agent/run.py` runs a Claude Agent SDK agent with those tools. Model ids come from env. By default each call is Arcade `tools.execute` for `Lpa.<Tool>` with `user_id` = the person, so it passes Arcade's hooks and lands on `lpa worker`; any refusal or failure is a tool error to the model, never a success. `--direct` runs them in-process through `tools.call`. The test path runs the tools directly, with no model.
-- `tools.worker_app()` (`lpa worker`) serves only `/worker/*`; the plain `/mcp` route arcade-mcp-server always adds answers 404.
+- `agent/run.py` runs a Claude Agent SDK agent with those tools. Model ids come from env. The tools run in-process through `tools.call`, so each call passes `gate_call`; a refusal or failure is a tool error to the model, never a success. The test path runs the tools directly, with no model.
 
 ### Part W: dashboard
 - `web.app.create_app(eng, chain, adapter, *, today) -> Starlette`. It is server-rendered with Jinja2 and has no SPA and no JS framework.

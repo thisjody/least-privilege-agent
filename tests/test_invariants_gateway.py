@@ -14,12 +14,10 @@ import httpx
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from starlette.testclient import TestClient
 
 from lpa import store
 from lpa.agent import tools
 from lpa.gateway import core
-from lpa.gateway.hooks import create_app
 from lpa.policy.authz import Decision, LocalAuthorizer, OpenFGAAuthorizer
 from lpa.receipts import Chain, Signer, load_public_key, verify
 
@@ -33,9 +31,9 @@ ALL = sorted({(f"{k}:{s}", "can_call", f"tool:{t}") for k, ss in (("user", USERS
 HOLDS = sorted((u, a) for u in USERS for a in APPS)   # (person, app) access the org may hold
 
 
-def oracle(tuples: set, holds: set, user: str, agent: str, tool: str, app: str | None, *, call: bool = True) -> bool:
-    """call=True: a tool call, which must name an app. call=False: tools/list visibility, tool level only."""
-    if call and not app:
+def oracle(tuples: set, holds: set, user: str, agent: str, tool: str, app: str | None) -> bool:
+    """A tool call, which must name an app."""
+    if not app:
         return False
     has = lambda u, r, o: (u, r, o) in tuples  # noqa: E731
     ok = has(f"user:{user}", "can_call", f"tool:{tool}") and has(f"agent:{agent}", "can_call", f"tool:{tool}")
@@ -148,29 +146,6 @@ def test_a_call_completes_only_if_the_policy_allows_it(tuples, holds, calls, mod
         assert all(r["body"]["data"]["allowed"] is (healthy and oracle(tuples, holds, r["body"]["actor"]["user"],
                    r["body"]["actor"]["agent"], r["body"]["subject"], r["body"]["data"]["resource"])) for r in got)
         assert verify(chain.all(), load_public_key(signer.public_pem())) == []
-
-
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(tuples=tuples_st, holds=holds_st, user=st.sampled_from(USERS + [""]), mode=mode_st)
-def test_tools_list_never_shows_a_disallowed_tool(tuples, holds, user, mode):
-    authz = make_authz(mode, tuples, holds)
-    # tools/list is tool level, so the org is never asked: its faults don't hide tools
-    healthy = mode in ("local", "http", "org_raise", "org_lying")
-    want = [t for t in TOOLS if healthy and user and oracle(tuples, holds, user, core.AGENT, t, None, call=False)]
-    assert core.filter_tools(authz, user, core.AGENT, TOOLS) == want
-    with tempfile.TemporaryDirectory() as d:
-        eng = store.connect(f"sqlite:///{d}/x.db")
-        client = TestClient(create_app(eng, Chain(eng, Signer.generate()), authz, token="t"))
-        pascal = {"".join(w.title() for w in t.split("_")): t for t in TOOLS}
-        kits = {"Lpa": {"tools": {p: [{"version": "1"}] for p in pascal}},
-                "Okta": {"tools": {"ListGrants": [{"version": "1"}]}}}
-        res = client.post("/access", json={"user_id": user, "toolkits": kits},
-                          headers={"Authorization": "Bearer t"}).json()
-        shown = res["only"].get("Lpa", {}).get("tools", {}) if "only" in res else {}
-        assert sorted(pascal[p] for p in shown) == sorted(want)
-        assert "Okta" not in res.get("only", {})
-        if "deny" in res:
-            assert res["deny"] == kits
 
 
 def test_gate_denies_when_the_record_fails(tmp_path):

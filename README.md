@@ -60,8 +60,8 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 | | |
 |---|---|
 | `policy/` | The agent's side in one OpenFGA model: which tools the person lets it call, and which tools and apps its own permission set covers. The person's own app access is never copied there; it is asked of the org on every call, so access the org removes is refused on the next call. |
-| `gateway/` | `gate_call()` checks (person, agent, tool, app) and writes the record before answering; any error is a no. `hooks.py` serves it to **Arcade Contextual Access** (`/access`, `/pre`, `/post`), so the same check runs when the tools are called through Arcade. |
-| `agent/` | A Claude Agent SDK agent with four tools written with arcade-mcp: `list_grants`, `usage_summary`, `list_groups`, `propose_cut`. There is no apply tool. |
+| `gateway/` | `gate_call()` checks (person, agent, tool, app) and writes the record before answering; any error is a no. Every tool call the agent makes goes through it. |
+| `agent/` | A Claude Agent SDK agent with four tools: `list_grants`, `usage_summary`, `list_groups`, `propose_cut`. There is no apply tool. |
 | `decide.py` | Grouping, severity, the replay and routing. |
 | `apply.py` | Applies and undoes one grant at a time by record id. The record is written before the change and after it, so a crash at any point is finished by `lpa reconcile`, never applied twice. |
 | `web/` | The dashboard, server-rendered. Sign-in is Okta (OIDC). |
@@ -73,7 +73,7 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 Storage is SQLite by default (created readable by its owner only); set `LPA_DB` to a Postgres URL for Postgres
 (`uv sync --extra web --extra postgres`: `uv sync` installs exactly the extras you name).
 
-## Against a real Okta org and Arcade
+## Against a real Okta org
 
 - **Okta:** set `OKTA_ORG_URL` and `OKTA_APPS` (a comma list of app ids) and a credential (below), then, in this order:
   1. `lpa import-okta` loads who is assigned to each app, directly or through a group, and who those people are.
@@ -112,9 +112,8 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
   - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
 - **The person's side:** set `LPA_ORG=okta` (with the same Okta settings) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
-- **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080 with a preshared key (kept in a file only its owner can read), loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for `lpa hooks`, including `OPENFGA_API_TOKEN_FILE`.
-- **Arcade:** run `lpa worker` (the tool server, with `ARCADE_WORKER_SECRET`; it answers only Arcade's signed `/worker/*` requests) and `lpa hooks` (with `LPA_HOOK_TOKEN`), each behind HTTPS. In the Arcade dashboard, add the worker as a server, and under Contextual Access create a webhook extension pointing at the hooks, with Bearer auth and every hook set to **Fail closed**. `scripts/live_arcade_check.sh`, run on the machine serving both, checks the whole path (its header lists what it needs).
-- **The agent:** `uv sync --extra agent`, then `lpa propose --agent`, with `ARCADE_API_KEY` and a Claude credential set (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, read by the Claude Agent SDK; the model is `LPA_MODEL`, default `claude-sonnet-5-5`). Every tool call the model makes goes through Arcade, so Arcade's hooks check it before our tool server runs it. `--direct` runs the tools in-process instead, still checked by the same policy, without Arcade.
+- **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080 with a preshared key (kept in a file only its owner can read), loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for the `lpa` commands, including `OPENFGA_API_TOKEN_FILE`.
+- **The agent:** `uv sync --extra agent`, then `lpa propose --agent`, with a Claude credential set (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, read by the Claude Agent SDK; the model is `LPA_MODEL`, default `claude-sonnet-5-5`). The tools run in the same process, and every call the model makes is checked and recorded by `gate_call` before it runs; a refusal comes back to the model as an error.
 
 ## What's guaranteed, and how it's checked
 

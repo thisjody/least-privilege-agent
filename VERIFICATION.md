@@ -3,12 +3,14 @@
 What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
 on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
-second blind review and docs check ran on it) and the commit after this file's (the second round's fixes).
+second blind review and docs check ran on it), `0b4a45e` (the second round's fixes) and the commit after this file's,
+which took the Arcade path out.
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. After the second
-round's fixes: **391 passed, 6 skipped**. The skips are the live tests (`-m live`), which need a real Okta org; they
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. After the Arcade path came
+out: **316 passed, 6 skipped** (391 before: 77 tests covered only that
+path, and the 2 of them that checked what the runner still does were rewritten without it). The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
 
@@ -43,9 +45,8 @@ scripted in the repo; this list is their record.
 - **Apply.** A removal still in flight finished after its authority was gone (the property test and two unit tests
   go red); the drift guard read from the class's current route; provisioning not re-read at apply time; an undo
   settling every grant of its class; a template written without its record.
-- **Arcade path.** Guard lets every path through; Arcade's success flag ignored; Arcade down swallowed; a refusal
-  not flagged to the model; a "success" with no value accepted; a policy passed on the Arcade path ignored; proxy
-  environment trusted; the timing log outside the deny path; the prompt naming no apps; the prompt naming no reasons.
+- **The agent runner.** A refusal not flagged to the model; the prompt naming no apps; the prompt naming no
+  reasons. (Shown again after the Arcade path came out, on the rewritten tests.)
 - **Dashboard.** No absolute sign-in lifetime; no sign-in time stored; no host check; dev mode binding beyond
   loopback; the raw callback error logged; a full record check on every visit; new receipts not checked; no full
   check after the first; the wall clock for the full check; a stray callback signing out; `/login` starting a sign-in
@@ -68,31 +69,12 @@ API token for any `lpa` command):
 - `collect-okta-log`, `policy-init --org okta`, `propose` and `decide --org okta` then found real classes. Nothing was
   approved or applied against the org in that run.
 
-**Arcade** (`scripts/live_arcade_check.sh 50` at `7fa28b0`; Arcade calls our Contextual Access hooks and our tool
-server through two Cloudflare quick tunnels; agent side in a real OpenFGA, person side from the demo org):
-
-| Check | Result |
-|---|---|
-| allowed (admin, github) | allowed |
-| policy says no (admin, netsuite) | refused by our `/pre` hook |
-| unknown person | refused |
-| hooks down | refused (fail closed) |
-| hooks back | allowed |
-| 50 allowed calls | 50 of 50 |
-
-| Timing (50 calls) | p50 | p95 |
-|---|---|---|
-| `tools.execute`, end to end | 389 ms | 436 ms |
-| our `/access` handler | 4.8 ms | 5.3 ms |
-| our `/pre` handler (policy + receipt) | 12.0 ms | 12.8 ms |
-| our `/post` handler | 5.0 ms | 5.5 ms |
-| tunnel round trip alone | 133 ms | 304 ms |
-
-Most of the end-to-end time is the network path (Arcade's cloud to the tunnels and back), not the checks.
-
-**The agent** (Claude, through Arcade, acting for `admin`): 31 tool calls allowed; the 3 calls on netsuite refused
-by policy and not retried; 6 classes proposed. `lpa decide` then sent 4 automatically and 2 to a card (one on the
-replay, one because the app deprovisions). The record exported and verified: 340 receipts, chain intact.
+**The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
+the demo org): 31 tool calls allowed; the 3 calls on netsuite refused by
+policy and not retried; 6 classes proposed. The model flagged one of its own proposals (warehouse service accounts
+with periodic use) for review, and `lpa decide` sent that one to a card on its replay (5 of 5 past cases would have
+broken); of the rest, 4 went automatically and salesforce went to a card because the app deprovisions. The record
+exported and verified: 46 receipts, chain intact.
 
 **The demo, from a fresh clone** (`915fe6f`, then again after the docs fixes): every number in the README's "What
 one run looks like" matched. `scripts/demo.sh --serve-as it.lead` then undid an automatic class: all 500 grants came
@@ -140,14 +122,17 @@ back and that template switched to asking first.
   `lpa auto` decides again first; and the rest as listed, except the SQLite transaction finding, which is narrowed
   below. A scan of the changes since `915fe6f` found nothing.
 - **Third review, of just the second round's fixes** (`99b7eb4..8f4b95a`; its scan found nothing): taking SQLite's
-  write lock for the whole of each transaction caused more than it fixed (the hooks refused calls while Okta was
+  write lock for the whole of each transaction caused more than it fixed (calls were refused while Okta was
   being read; other writers failed at once), so that change was taken out and the claim narrowed instead. Its other
   findings are narrowed below, apart from one display fix (a removal still held showed on its card as already
   made). One finding is narrowed rather than fixed: the Okta person check's
-  2 s budget doesn't cover getting a fresh OAuth token (about once an hour); a slow refresh is still a no, because
-  the hook times out, but the call's receipt is written when the check returns.
+  2 s budget doesn't cover getting a fresh OAuth token (about once an hour); a slow refresh can hold that one call
+  for up to the adapter's 15 s timeout, and one that fails is a no.
 - **Docs against a fresh clone** (`915fe6f`, then `99b7eb4`; the second found three small mismatches, fixed): every number matched; four places a new reader would get stuck (uv
   on the PATH, the undo step's user, the offline check reading an empty record, settings never named) are fixed.
+- **Taking the Arcade path out** (Arcade's hosted tool calls and its Contextual Access hooks, which earlier commits
+  ran live) only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
+  run; not a new scan or blind review.
 - **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
 
 ## Not covered
@@ -157,10 +142,6 @@ back and that template switched to asking first.
 - **The real-org path end to end.** Import, history, propose and decide ran against the test org; approving and
   applying there did not (the adapter's remove and restore were checked live on their own). Group assignments
   weren't run live (the test org has none).
-- **The live Arcade loop used the demo org for the person's side**, and ran before OpenFGA required its key (the
-  keyed server is checked in the contract test and was started and reused live by the script).
-- **Quick tunnels.** Live hooks ran behind Cloudflare quick tunnels on one box, not a production deployment; the
-  timings include them.
 - **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
   ended only once the account is off (Okta has no contract end date); a service or break-glass account is only
   recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.

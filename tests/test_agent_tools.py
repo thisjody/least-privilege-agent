@@ -90,12 +90,6 @@ def test_propose_all(ctx):
     assert kinds(ctx).count("propose") == 2 and kinds(ctx).count("call") == 3
 
 
-def test_arcade_mcp_app_has_exactly_the_four_tools():
-    pytest.importorskip("arcade_mcp_server")
-    names = sorted(t.definition.name for t in tools.build_mcp_app()._catalog)
-    assert names == ["ListGrants", "ListGroups", "ProposeCut", "UsageSummary"]
-
-
 def test_runner_imports_and_builds_its_tools():
     pytest.importorskip("claude_agent_sdk")
     from lpa.agent import run
@@ -122,3 +116,37 @@ def test_a_failing_tool_is_an_error_not_an_escape(ctx, monkeypatch):
     monkeypatch.setattr(rules, "candidates", boom)
     assert tools.call(ctx, "propose_cut", app="crm", permset="crm-read", reason="unused") == {
         "error": "the tool failed (RuntimeError)"}
+
+
+def test_run_checks_every_call_and_a_refusal_is_a_tool_error(ctx, monkeypatch):
+    """The model's calls go through the gate: an allowed one returns its value, a refused one runs nothing and comes
+    back to the model as an error."""
+    from lpa.agent import run
+    seen = {}
+
+    async def fake_run(caller, user, prompt):   # stands in for the model: one allowed call, one refused
+        seen["ok"] = caller("list_grants", {"app": "crm"})
+        seen["no"] = caller("list_grants", {"app": "hr"})
+        return "done"
+    monkeypatch.setattr(run, "_run", fake_run)
+    assert run.run(ctx.eng, ctx.chain, user="alice", today=TODAY, authz=ctx.authz) == "done"
+    assert seen["ok"]["app"] == "crm" and "denied" in seen["no"]
+    assert run.result(seen["ok"])["is_error"] is False and run.result(seen["no"])["is_error"] is True
+    assert run.result({"error": "x"})["is_error"] is True
+    assert kinds(ctx) == ["call", "call"]
+
+
+def test_the_prompt_names_the_apps_and_the_reasons(ctx, monkeypatch):
+    """None of the tools lists apps, so the run has to say which ones there are, or the model can't start; and the
+    reasons propose_cut takes, or it has to guess."""
+    from lpa.agent import run
+    from lpa.models import REASONS
+    seen = {}
+
+    async def fake_run(caller, user, prompt):
+        seen["prompt"] = prompt
+        return "done"
+    monkeypatch.setattr(run, "_run", fake_run)
+    run.run(ctx.eng, ctx.chain, user="alice", today=TODAY, authz=ctx.authz)
+    assert all(a in seen["prompt"] for a in ("crm", "hr"))   # every app, including the one the agent may not read
+    assert all(f"`{r}`" in seen["prompt"] for r in REASONS)
