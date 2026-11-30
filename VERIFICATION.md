@@ -3,8 +3,8 @@
 What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
 on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
-second blind review and docs check ran on it), `0b4a45e` (the second round's fixes) and the commit after this file's,
-which took the Arcade path out.
+second blind review and docs check ran on it), `0b4a45e` (the second round's fixes) and `264a8c1`, which took the Arcade
+path out (the suite, the live agent run and gitleaks below ran on it).
 
 ## The suite
 
