@@ -71,10 +71,11 @@ _ROUTES = [
     ("GET", re.compile(r"^/api/v1/logs$"), "logs"),
     ("GET", re.compile(rf"^/api/v1/apps/{_ID}$"), "get_app"),
     ("GET", re.compile(rf"^/api/v1/users/{_ID}$"), "get_user"),
+    ("GET", re.compile(rf"^/api/v1/users/{_ID}/groups$"), "user_groups"),
 ]
 _SCOPE = {"app_users": "okta.apps.read", "get_app_user": "okta.apps.read", "get_app": "okta.apps.read",
           "assign": "okta.apps.manage", "unassign": "okta.apps.manage", "logs": "okta.logs.read",
-          "get_user": "okta.users.read"}
+          "get_user": "okta.users.read", "user_groups": "okta.users.read"}
 
 
 def _b64d(s: str) -> bytes:
@@ -89,6 +90,7 @@ class OktaFake(BaseAdapter):
         self.rate_limit, self.page_size, self.max_limit = rate_limit, page_size, max_limit
         self.users: set[str] = set()
         self.people: dict[str, dict] = {}                 # uid -> {"status", "profile"} (seed_user)
+        self.groups: dict[str, list[str]] = {}            # uid -> the names of the groups they are in
         self.created: dict[tuple[str, str], str] = {}     # (app, uid) -> when the app user was created
         self.app_users: dict[str, dict[str, dict]] = {}
         self.features: dict[str, list[str] | None] = {}   # app -> its enabled provisioning features (None: absent)
@@ -347,6 +349,12 @@ class OktaFake(BaseAdapter):
         p = self.people.get(uid, {"status": "ACTIVE", "profile": {}})
         return self._resp(req, 200, {"id": uid, "status": p["status"], "created": "2024-06-01T00:00:00.000Z",
                                      "profile": {"login": f"{uid}@example.test", **copy.deepcopy(p["profile"])}}, rl)
+
+    def _h_user_groups(self, req, rl, q, body, uid):
+        if uid not in self.users:
+            return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
+        return self._page(req, rl, q, [{"id": f"00g{i}", "type": "OKTA_GROUP", "profile": {"name": n}}
+                                       for i, n in enumerate(self.groups.get(uid, ["Everyone"]))])
 
     def _h_get_app(self, req, rl, q, body, app):
         if app not in self.app_users:

@@ -110,7 +110,7 @@ src/lpa/
   - **Templates**: edit approver, auto, threshold, ceiling and daily cap; each save writes a `template_edit` receipt.
   - **Receipts**: the latest receipts, and the `verify` result.
   - The header always says "History: N days" (from `store.history_span`).
-- Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`.
+- Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`. Each change (answer, undo, template edit) first asks Okta about the person (`OktaAdapter.person_now`: account on, group names; any error refuses the change), so Okta sign-in needs `--org okta`. The cookie carries a sign-in id the process keeps in memory; sign-out or a restart ends it.
 - CSRF token on every POST.
 - The words are plain admin words. No "invariant" and no "receipt chain" in the UI. Say "record" and "signed".
 

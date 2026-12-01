@@ -66,11 +66,28 @@ def okta_env(monkeypatch):
     monkeypatch.setenv("LPA_SESSION_SECRET", "x" * 40)
 
 
+class OrgNow:
+    """Stands in for OktaAdapter.person_now: whether the person is on in Okta, and their groups, read now."""
+    def __init__(self):
+        self.on, self.groups, self.fail, self.asked = True, ("iam-approvers",), False, []
+
+    def person_now(self, uid):
+        self.asked.append(uid)
+        if self.fail:
+            raise RuntimeError("Okta did not answer")
+        return self.on, self.groups
+
+
 @pytest.fixture
-def client(tmp_path, fake, okta_env):
+def org():
+    return OrgNow()
+
+
+@pytest.fixture
+def client(tmp_path, fake, okta_env, org):
     from lpa.web.app import create_app
     eng = store.connect(f"sqlite:///{tmp_path}/o.db")
-    return TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=object(), today=date(2026, 11, 26)))
+    return TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=org, today=date(2026, 11, 26)))
 
 
 def begin(client, fake) -> dict:
@@ -169,7 +186,7 @@ def test_groups_claim_is_kept_for_approver_checks(tmp_path, fake, okta_env):
         store.put_template(c, Template("admin", "group:iam-approvers"))
         store.put_template(c, Template("viewer", "someone-else"))
     for claim, can in ((["eng", "iam-approvers"], True), (["eng"], False), ("iam-approvers", False), (None, False)):
-        cl = TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=object(), today=date(2026, 11, 26)))
+        cl = TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=OrgNow(), today=date(2026, 11, 26)))
         fake.override = {} if claim is None else {"groups": claim}
         q = begin(cl, fake)
         assert "groups" in q["scope"].split()
@@ -219,7 +236,7 @@ def test_a_stray_callback_leaves_a_signed_in_session_alone(client, fake):
 
 
 def test_a_sign_in_time_may_be_a_little_ahead_of_this_server(client, fake, monkeypatch):
-    """With several dashboard servers, one whose clock is a little behind still accepts a fresh sign-in."""
+    """A small step back of this server's clock (an NTP correction) doesn't sign everyone out."""
     from lpa.web import app as app_mod
     clock = [3_000_000.0]
     monkeypatch.setattr(app_mod, "_now", lambda: clock[0])
@@ -242,3 +259,91 @@ def test_the_callback_error_cannot_forge_log_lines(client, fake, caplog):
 def test_okta_mode_answers_only_on_its_own_address(client, fake):
     assert client.get("/login", follow_redirects=False).status_code == 303
     assert client.get("http://evil.test/login", follow_redirects=False).status_code == 400
+
+
+# ---- a sign-in can't outlast its revocation for a change, and a copied cookie ends with its sign-in ----------------
+
+@pytest.fixture
+def approvers(tmp_path, fake, okta_env, org):
+    """A dashboard with one template whose approver is the Okta group iam-approvers, and a client signed in as a
+    member of it (by the ID token's groups claim)."""
+    from lpa.models import Template
+    from lpa.web.app import create_app
+    eng = store.connect(f"sqlite:///{tmp_path}/r.db")
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "group:iam-approvers"))
+    cl = TestClient(create_app(eng, Chain(eng, Signer.generate()), adapter=org, today=date(2026, 11, 26)))
+    fake.override = {"groups": ["iam-approvers"]}
+    _sign_in(cl, fake)
+    return eng, cl
+
+
+def _csrf(cl) -> str:
+    import re
+    return re.search(r'name="csrf" value="([^"]+)"', cl.get("/cards").text).group(1)
+
+
+def _save(cl, cap: int):
+    return cl.post("/templates/save", follow_redirects=False, data={
+        "csrf": _csrf(cl), "permset": "admin", "approver": "group:iam-approvers", "threshold": "0",
+        "daily_cap": str(cap), "ceiling": "LOW"})
+
+
+def _cap(eng) -> int:
+    with eng.connect() as c:
+        return store.get_template(c, "admin").daily_cap
+
+
+def test_every_change_asks_okta_about_the_person_first(approvers, org):
+    """Okta is asked on each change, so taking someone out of the approver group (or turning their account off) stops
+    their next change, not their next sign-in an hour later."""
+    eng, cl = approvers
+    assert _save(cl, 7).status_code == 303 and _cap(eng) == 7 and org.asked == ["00u1"]
+    org.groups = ("eng",)                                   # removed from the approver group in Okta
+    assert _save(cl, 8).status_code == 403 and _cap(eng) == 7
+    org.groups = ("iam-approvers",)
+    org.on = False                                          # account turned off in Okta
+    assert _save(cl, 9).status_code == 403 and _cap(eng) == 7
+    assert not signed_in(cl)                                # and that sign-in is over
+
+
+@pytest.mark.parametrize("path", ["/cards/answer", "/applied/undo", "/templates/save"])
+def test_an_account_turned_off_in_okta_can_change_nothing(approvers, org, path):
+    _, cl = approvers
+    token = _csrf(cl)
+    org.on = False
+    r = cl.post(path, data={"csrf": token, "class_id": "x|admin|unused", "answer": "rejected", "permset": "admin"},
+                follow_redirects=False)
+    assert r.status_code == 403 and org.asked == ["00u1"]
+
+
+def test_okta_not_answering_changes_nothing(approvers, org):
+    eng, cl = approvers
+    org.fail = True
+    assert _save(cl, 7).status_code == 503 and _cap(eng) != 7
+    assert signed_in(cl)                                    # an outage isn't a sign-out
+
+
+def test_a_copied_cookie_ends_when_its_sign_in_does(tmp_path, fake, okta_env, org):
+    """The cookie names a sign-in this server keeps. Sign-out ends it for every copy; so does a restart."""
+    from lpa.web.app import create_app
+    eng = store.connect(f"sqlite:///{tmp_path}/c.db")
+    chain = Chain(eng, Signer.generate())
+    app = create_app(eng, chain, adapter=org, today=date(2026, 11, 26))
+    cl = TestClient(app)
+    _sign_in(cl, fake)
+    copy = TestClient(app, cookies={"lpa_session": cl.cookies["lpa_session"]})
+    assert signed_in(copy)
+    assert cl.post("/logout", data={"csrf": _csrf(cl)}).status_code == 200
+    assert not signed_in(copy)                              # the copy is signed out too
+    _sign_in(cl, fake)
+    restarted = TestClient(create_app(eng, chain, adapter=org, today=date(2026, 11, 26)),
+                           cookies={"lpa_session": cl.cookies["lpa_session"]})
+    assert not signed_in(restarted)
+
+
+def test_okta_sign_in_needs_an_org_it_can_ask(tmp_path, okta_env):
+    from lpa.web.app import create_app
+    eng = store.connect(f"sqlite:///{tmp_path}/n.db")
+    with pytest.raises(RuntimeError, match="--org okta"):
+        create_app(eng, Chain(eng, Signer.generate()), adapter=object(), today=date(2026, 11, 26))

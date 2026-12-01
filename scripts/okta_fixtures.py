@@ -23,6 +23,14 @@ run), signs in through /api/v1/authn and follows /login/sessionCookieRedirect to
 default app policy asks for two factors, so the apps in SIGNINS are moved to their own app sign-in policy,
 lpa-test-signin: password only, and only for members of the lpa-test-signin group (everyone else is denied).
 Prints export OKTA_TEST_SIGNINS=<user>:<app>,... . --teardown removes the policy and the group.
+
+    LPA_BASE_URL=http://localhost:8765 python scripts/okta_fixtures.py --dashboard > okta_dashboard.env
+
+creates the dashboard's sign-in app, lpa-test-dashboard: an OIDC web app (authorization code with PKCE, client secret)
+whose only redirect is $LPA_BASE_URL/callback, under the lpa-test-signin policy and assigned to that group, with
+lpa-test-1 in the group. An earlier one is deleted first, so its secret is never read back. Prints exports for
+OKTA_CLIENT_ID, OKTA_CLIENT_SECRET (keep the file private), LPA_BASE_URL and OKTA_TEST_DASHBOARD_USER (the login that
+signs in; tests/test_web_live.py gives it a fresh password each run). --teardown removes it too.
 """
 from __future__ import annotations
 
@@ -137,7 +145,8 @@ def policy_id(name: str) -> str | None:
                  if p["name"] == name), None)
 
 
-def signins() -> None:
+def signin_policy() -> tuple[str, str]:
+    """The lpa-test-signin group and app sign-in policy (password only, for that group; everyone else denied)."""
     gid = group_id(SIGNIN) or call("POST", "/api/v1/groups", json={"profile": {
         "name": SIGNIN, "description": "lpa test users that may sign in with a password only"}}).json()["id"]
     pid = policy_id(SIGNIN) or call("POST", "/api/v1/policies", json={
@@ -155,6 +164,11 @@ def signins() -> None:
             "actions": {"appSignOn": {"access": "ALLOW", "verificationMethod": {
                 "type": "ASSURANCE", "factorMode": "1FA", "reauthenticateIn": "PT2H",
                 "constraints": [{"knowledge": {"types": ["password"]}}]}}}})
+    return gid, pid
+
+
+def signins() -> None:
+    gid, pid = signin_policy()
     out = []
     for i, label in SIGNINS:
         login = f"lpa-test-{i}@example.com"
@@ -223,10 +237,41 @@ def service_app() -> None:
     print(f"export OKTA_SERVICE_CLIENT_ID={cid}")
 
 
+DASHBOARD, DASHBOARD_USER = "lpa-test-dashboard", 1
+
+
+def dashboard() -> None:
+    base = os.environ.get("LPA_BASE_URL", "http://localhost:8765").rstrip("/")
+    gid, pid = signin_policy()
+    old = app_id(DASHBOARD)
+    if old:
+        drop(old)
+    app = call("POST", "/api/v1/apps", json={
+        "name": "oidc_client", "label": DASHBOARD, "signOnMode": "OPENID_CONNECT",
+        "credentials": {"oauthClient": {"token_endpoint_auth_method": "client_secret_basic",
+                                        "pkce_required": True}},
+        "settings": {"oauthClient": {"application_type": "web", "grant_types": ["authorization_code"],
+                                     "response_types": ["code"], "redirect_uris": [f"{base}/callback"],
+                                     "consent_method": "TRUSTED"}}}).json()
+    aid, cred = app["id"], app["credentials"]["oauthClient"]
+    call("PUT", f"/api/v1/apps/{aid}/policies/{pid}")
+    call("PUT", f"/api/v1/apps/{aid}/groups/{gid}", json={})
+    login = f"lpa-test-{DASHBOARD_USER}@example.com"
+    uid = user_id(f"lpa-test-{DASHBOARD_USER}")
+    if not uid:
+        raise SystemExit("run the setup first (no --dashboard)")
+    call("PUT", f"/api/v1/groups/{gid}/users/{uid}")
+    print(f"export OKTA_CLIENT_ID={cred['client_id']}")
+    print(f"export OKTA_CLIENT_SECRET={cred['client_secret']}")
+    print(f"export LPA_BASE_URL={base}")
+    print(f"export OKTA_TEST_DASHBOARD_USER={login}")
+
+
 def teardown() -> None:
-    aid = app_id(SERVICE)
-    if aid:
-        drop(aid)
+    for label in (SERVICE, DASHBOARD):
+        aid = app_id(label)
+        if aid:
+            drop(aid)
     for label in APPS:
         aid = app_id(label)
         if aid:
@@ -253,5 +298,7 @@ if __name__ == "__main__":
         service_app()
     elif "--signins" in sys.argv:
         signins()
+    elif "--dashboard" in sys.argv:
+        dashboard()
     else:
         setup()

@@ -39,10 +39,10 @@ log = logging.getLogger("lpa.web")
 HERE = Path(__file__).parent
 SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
-SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active: then Okta is asked again (and the groups re-read)
+SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active; Okta is also asked about the person before each change
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
-CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (another server signed it)
+CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (after a small step back)
 ANSWERS = ("approved", "approved_except", "rejected")
 RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
 REASON = {"unused": "haven't used it in {w} days",
@@ -193,6 +193,13 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     jenv = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(default=True))
     jenv.filters["plural"] = _plural
 
+    if oidc is not None and not callable(getattr(adapter, "person_now", None)):
+        raise RuntimeError("Okta sign-in asks Okta about the person before every change: serve with --org okta.")
+    # The sign-ins this process made: session id -> sign-in time. A cookie counts only while its id is here, so
+    # sign-out (or a restart) ends every copy of it. Held in memory: the dashboard runs as one process.
+    live: dict[str, int] = {}
+    live_lock = threading.Lock()
+
     if oidc is not None:
         host = urlsplit(os.environ.get("LPA_BASE_URL", "").strip()).hostname
         if not host:
@@ -204,12 +211,36 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     def who(request: Request) -> str:
         if dev_user:
             return dev_user
-        u, at = request.session.get("user"), request.session.get("at")
-        if u and isinstance(at, int) and -CLOCK_SKEW <= _now() - at <= SIGN_IN_FOR:
+        u, at, sid = request.session.get("user"), request.session.get("at"), request.session.get("sid")
+        with live_lock:
+            known = isinstance(sid, str) and sid in live
+        if u and known and isinstance(at, int) and -CLOCK_SKEW <= _now() - at <= SIGN_IN_FOR:
             return u
-        if u:   # expired: sign in again, which asks Okta (and re-reads the groups)
-            request.session.clear()
+        if u:   # expired or ended: sign in again, which asks Okta (and re-reads the groups)
+            end(request)
         raise HTTPException(303, headers={"Location": "/login"})
+
+    def end(request: Request) -> None:
+        with live_lock:
+            live.pop(request.session.get("sid"), None)
+        request.session.clear()
+
+    def confirmed(request: Request) -> str:
+        """For a change: the signed-in person, after asking Okta now whether their account is on, and taking their
+        groups from that answer. Revoking someone in Okta stops their next change, not their next sign-in."""
+        user = who(request)
+        if dev_user:
+            return user
+        try:
+            on, member_of = adapter.person_now(request.session.get("sub"))
+        except Exception:  # noqa: BLE001 - fail closed; the detail goes to the log
+            log.warning("could not confirm the signed-in person with Okta", exc_info=True)
+            raise HTTPException(503, "Okta could not confirm your sign-in just now. Nothing was changed.") from None
+        if not on:
+            end(request)
+            raise HTTPException(403, "Your Okta account is off. Nothing was changed.")
+        request.session["groups"] = list(member_of[:MAX_GROUPS])
+        return user
 
     def groups(request: Request) -> tuple[str, ...]:
         """The signed-in person's Okta groups, from the ID token at sign-in."""
@@ -265,7 +296,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "cards.html", cards=items, mine=sum(1 for i in items if i["can_act"]))
 
     async def answer(request: Request) -> Response:
-        user = who(request)
+        user = confirmed(request)
         form = await checked_form(request)
         cid, ans = field(form, "class_id"), field(form, "answer")
         if ans not in ANSWERS:
@@ -333,7 +364,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "applied.html", rows=rows)
 
     async def undo(request: Request) -> Response:
-        user = who(request)
+        user = confirmed(request)
         form = await checked_form(request)
         cid = field(form, "class_id")
         with eng.connect() as c:
@@ -382,7 +413,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "templates.html", rows=rows)
 
     async def save_template(request: Request) -> Response:
-        user = who(request)
+        user = confirmed(request)
         form = await checked_form(request)
         permset = field(form, "permset")
         try:
@@ -470,19 +501,22 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if dev_user or "oidc" not in request.session:
             return back("/cards")   # no sign-in in progress: leave the session as it is
         try:
-            user, member_of = oidc.finish(request.session, dict(request.query_params))
+            user, member_of, sub = oidc.finish(request.session, dict(request.query_params))
         except SignInError as e:
             log.warning("sign-in refused: %s", _one_line(str(e)))
             return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
-        request.session.clear()
-        request.session["user"] = user
-        request.session["groups"] = list(member_of[:MAX_GROUPS])
-        request.session["at"] = int(_now())
+        end(request)
+        now, sid = int(_now()), secrets.token_urlsafe(32)
+        with live_lock:
+            for old in [k for k, t in live.items() if now - t > SIGN_IN_FOR + CLOCK_SKEW]:
+                del live[old]
+            live[sid] = now
+        request.session.update(user=user, sub=sub, groups=list(member_of[:MAX_GROUPS]), at=now, sid=sid)
         return back("/cards")
 
     async def logout(request: Request) -> Response:
         await checked_form(request)
-        request.session.clear()
+        end(request)
         return render(request, "signed_out.html", user=None, message="You're signed out.")
 
     routes = [Route("/", home), Route("/cards", cards), Route("/cards/answer", answer, methods=["POST"]),

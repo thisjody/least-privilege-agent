@@ -106,7 +106,11 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   - `scripts/okta_fixtures.py` builds a small `lpa-test-*` world in a test org; `--signins` signs some of its users in, so there is real usage to read; `--teardown` removes all of it.
 - **Dashboard sign-in:** an Okta OIDC web app. Set `OKTA_ORG_URL`, `OKTA_CLIENT_ID`, `OKTA_CLIENT_SECRET`,
   `LPA_BASE_URL` (the dashboard's own address; it answers on no other host name) and `LPA_SESSION_SECRET` (32 or more
-  characters). A sign-in lasts an hour, then Okta is asked again.
+  characters), and serve with `--org okta`. A sign-in lasts an hour, then Okta is asked again. Before every change
+  (an answer, an undo, a template edit) the dashboard also asks Okta whether the person's account is still on and
+  which groups they are in, so someone turned off or taken out of the approver group can change nothing from then on.
+  Sign-out ends the sign-in for every copy of its cookie. Sign-ins are held in the dashboard's memory, so it runs as
+  one process and a restart signs everyone out.
 - **Approvers:** a template's approver is one person's Okta login, or `group:<name>` for anyone in that Okta group. The group comes from the ID token's `groups` claim, so give the dashboard's Okta app a groups claim filter that includes it.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
   - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.

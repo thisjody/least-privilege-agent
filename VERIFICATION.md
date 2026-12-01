@@ -75,8 +75,22 @@ API token for any `lpa` command):
   `decide --org okta` made 3 cards (no history yet, so none could go automatically). Approving one removed that
   assignment in Okta; undo put it back with the same role and privilege; `reconcile` found nothing left to do; a
   re-import saw only the assignment's new date (see "An undo resets the grant's age"). The 23 receipts verify.
-  Approve and undo ran through the functions the dashboard calls, not through the dashboard itself: against a real
-  org the dashboard needs Okta sign-in, which wasn't run live.
+  Approve and undo ran through the functions the dashboard calls, not through the dashboard itself;
+- the dashboard's Okta sign-in (the fourth round, `tests/test_web_live.py`, `-m live`): `okta_fixtures.py
+  --dashboard` made the OIDC web app `lpa-test-dashboard` (code + PKCE, client secret, one redirect,
+  `http://localhost:8765/callback`, under the password-only test policy). The test gives `lpa-test-1` a fresh
+  password (in memory only), serves the dashboard over HTTP with uvicorn against the real org, and drives one cookie jar
+  as the browser: `/cards` sent it to `/login`, `/login` to Okta's authorize endpoint; after Okta's password sign-in,
+  Okta redirected to `/callback` with a code, the dashboard traded it, checked the ID token and showed `/cards` as
+  `lpa-test-1@example.com`. As that approver it rejected a seeded card (one signed `approve` receipt, actor
+  `lpa-test-1@example.com`). Then the user was suspended in Okta mid-session: the next change (a template edit) was
+  refused with 403 and changed nothing, a copy of the session cookie no longer signed in, and the user was
+  unsuspended. The run's log:
+  `GET /login -> 303 to Okta's authorize endpoint` / `Okta password sign-in -> SUCCESS` /
+  `redirects: …/login/sessionCookieRedirect -> …/oauth2/v1/authorize -> http://localhost:8765/callback ->
+  http://localhost:8765/cards` / `signed in to the dashboard as lpa-test-1@example.com` / `answered the card as the
+  signed-in approver (rejected)` / `suspended in Okta mid-session: the next change was refused (403), and the
+  session's cookie no longer signs in; unsuspended again` / `record: 1 receipts verify`. 1 passed.
 
 **The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
 the demo org), three runs, all with the same outcome: 31 tool calls allowed; the 3 calls on netsuite refused by
@@ -151,8 +165,11 @@ back and that template switched to asking first.
 
 - **Three agent runs.** The model's choices vary between runs; the guarantees don't depend on them (every call is
   checked). Three runs gave the same outcome; that is a small sample.
-- **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in and an
-  automatic removal against the org (which needs history the test org doesn't have) weren't run live.
+- **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in ran live
+  for one person named as approver; a group approver through the ID token's `groups` claim didn't (the test app has no
+  groups claim filter; before a change the groups are read from Okta's API, which did run live). An automatic removal
+  against the org (which needs history the test org doesn't have) wasn't run live, and neither was an approval that
+  removes access through the dashboard (the live run rejected its card).
 - **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
   ended only once the account is off (Okta has no contract end date); a service or break-glass account is only
   recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.
@@ -161,8 +178,13 @@ back and that template switched to asking first.
 - **An undo resets the grant's age.** The restored assignment is new in Okta, so it isn't called unused for 90 days.
 - **An import running while a change is applied** can mark that grant present again until the next import.
 - **One request per person** on import; not measured on a large org.
-- **A sign-in can outlast its revocation by up to an hour**, and a copied session cookie stays valid until its hour
-  is up. **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
+- **A sign-in outlasts its revocation only for viewing.** Before every change (answer, undo, template edit) the
+  dashboard asks Okta whether the person's account is on and which groups they are in, so someone turned off or taken
+  out of the approver group changes nothing from then on (run live: a suspended approver's next change was refused);
+  if Okta doesn't answer, the change is refused. Pages can still be viewed until the sign-in's hour is up. A copied
+  session cookie works, for viewing and for changes as that person, until the person signs out, Okta turns them off,
+  the hour is up, or the dashboard restarts. Sign-ins are held in the dashboard's memory, so it runs as one process.
+  **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
   later (`lpa verify` checks everything, every time).
 - **Anchors are only as independent as their bucket.** In the live check the bucket was ours; in a deployment it
   should belong to whoever checks the record.
