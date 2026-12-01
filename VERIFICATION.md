@@ -175,8 +175,11 @@ back and that template switched to asking first.
 - **A removal already on its way** when its person signs in again still finishes; the next decide stops the rest.
 - **An approved card for an app that turned provisioning on afterwards** stops: nothing more is removed, and the
   card stays approved. Answering it again (after a new decide, with the warning) isn't built.
-- **One unexplained failure.** Before the Arcade path came out, the apply property test failed once in about
-  eleven full-suite runs, as a Hypothesis "inconsistent data generation" error its rerun didn't repeat; it never
-  failed when run alone (six fixed seeds). Since then it has passed 15 full runs in a row. At the old rate that would
-  happen about one time in four, so it isn't shown to be gone, and the cause isn't found.
+- **The old intermittent failure was a timeout.** The apply property test failed about once in eleven full-suite
+  runs, as a Hypothesis "inconsistent data generation" error. It takes about 65 seconds on an idle box, and the
+  suite gave every test 120. On a loaded box it ran past that: pytest-timeout stopped it inside an example,
+  Hypothesis replayed that example, the replay ran further, and Hypothesis reported the mismatch instead of the
+  timeout (which was printed higher up and cut off in the tail we read). Squeezing the test onto one shared core
+  reproduces the same error and the same steps at the 120-second limit. The test now has its own 600-second
+  limit, and under the same squeeze it passed in 192 seconds. The apply code was not involved.
 - **Not run:** soak, load or mutation testing. No claim here depends on them.
