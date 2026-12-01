@@ -225,8 +225,17 @@ back and that template switched to asking first.
 - **A removal already on its way** when its person signs in again still finishes; the next decide stops the rest.
 - **An approved card for an app that turned provisioning on afterwards** stops: nothing more is removed, and the
   card stays approved. Answering it again (after a new decide, with the warning) isn't built.
-- **One unexplained failure.** Before the Arcade path came out, the apply property test failed once in about
-  eleven full-suite runs, as a Hypothesis "inconsistent data generation" error its rerun didn't repeat; it never
-  failed when run alone (six fixed seeds). Since then it has passed 15 full runs in a row. At the old rate that would
-  happen about one time in four, so it isn't shown to be gone, and the cause isn't found.
+- **The old intermittent failure reproduces as a timeout.** The apply property test failed twice in roughly 8 to 11
+  full-suite runs, with Hypothesis "inconsistent data generation" ("the second run stopped drawing earlier than the
+  first run"; steps `ApplyMachine()`, `teardown()`). The run that failed took 218 s against the usual ~150 s, and
+  only the last lines of its output were kept. In 12 full runs the test took 52 to 65 s, and the suite's limit was
+  120 s. With the test and three busy loops pinned to one core (`taskset -c 3`) on `31ec88e`, it failed at the 120 s
+  limit with that same error, those same steps, and `Failed: Timeout (>120.0s)` about 50 lines above the end.
+  Lowering the limit to 27 s and 41 s gave the same error, and 8 s and 13 s gave its mirror ("drew more data"), each
+  with the timeout further up. The mechanism is inferred from those reproductions, not from the lost log:
+  pytest-timeout raised inside a running example, Hypothesis counted it as a failure, and the example stopped at a
+  different point than another that began the same way. The test now has its own 600 s limit. Under the same squeeze
+  it passed (192 s, one run, on `3967339`; `5c73856` changes only its comment), and on `5c73856` it passed 12
+  full-suite runs in a row (318 passed, 6 skipped each). The 15 earlier clean runs predate the fix. The reproduction
+  needed no change to the apply code.
 - **Not run:** soak, load or mutation testing. No claim here depends on them.
