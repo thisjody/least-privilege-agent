@@ -4,12 +4,13 @@ What was checked, on which commit, and what isn't covered. Everything ran on a L
 on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the Arcade
-path out, and `7ecadda`, the third round (the undo message, a group in the test org, the real-org path run live).
+path out, `7ecadda`, the third round (the undo message, a group in the test org, the real-org path run live), and
+`3dc40ca`, the fourth round's fixes merged (the live tests and five more agent runs ran on it).
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `7ecadda`: **318 passed,
-6 skipped**. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `3dc40ca`: **340 passed,
+7 skipped**. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
@@ -100,13 +101,25 @@ API token for any `lpa` command):
   http://localhost:8765/cards` / `signed in to the dashboard as lpa-test-1@example.com` / `answered the card as the
   signed-in approver (rejected); receipt …` / `suspended in Okta mid-session: the next change was refused (403), and the
   session's cookie no longer signs in; unsuspended again` / `record: 1 receipts verify`. 1 passed.
+- **On `3dc40ca`** (the fourth round's fixes merged): `okta_fixtures.py --signins` made fresh sign-ins (the same three
+  user:app pairs), then every live test ran against the test org, 7 passed:
+  `test_authz_people::test_live_okta_removal_counts_on_the_next_call`, `test_okta_adapter::test_live_reads`,
+  `test_live_remove_and_restore_round_trip`, `test_live_signins_show_up_as_usage`, `test_okta_org::test_live_import`,
+  `test_okta_syslog::test_live_collect`, `test_web_live::test_live_dashboard_sign_in_and_an_answer`.
 
 **The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
-the demo org), three runs, all with the same outcome: 31 tool calls allowed; the 3 calls on netsuite refused by
-policy and not retried; 6 classes proposed. The model flagged one of its own proposals (warehouse service accounts
-with periodic use) for review, and `lpa decide` sent that one to a card on its replay (5 of 5 past cases would have
-broken); of the rest, 4 went automatically and salesforce went to a card because the app deprovisions. Each record
-exported and verified: 46 receipts, chain intact.
+the demo org), eight runs: three in the third round, then five on `3dc40ca`. All eight had the same outcome: 31
+tool calls allowed; the 3 calls on netsuite refused by policy and not retried; 6 classes proposed. The model flagged
+one of its own proposals (warehouse service accounts with periodic use) for review, and `lpa decide` sent that one to
+a card on its replay (5 of 5 past cases would have broken); of the rest, 4 went automatically and salesforce went to
+a card because the app deprovisions. Each record exported and verified: 46 receipts, chain intact. In the five
+runs on `3dc40ca` the 31 allowed calls were the same each time: 8 each of `list_grants`, `usage_summary` and
+`list_groups`, and 7 `propose_cut`, one of them for github-admin, where the rules found no grants (so no proposal).
+Only the model's summary varied: two of the five counted that empty call as a seventh proposal, and one said it
+shouldn't have proposed the warehouse class rather than asking for it to be checked. All five said they left aws and
+taxprep alone because their usage history ends months before today. Four gave today as 2026-12-01, the machine's
+date, not the `--today` the run was given (2026-11-26): the prompt doesn't name the date, so the model takes it from
+its environment. It didn't change what was proposed (the history ends in May and June either way).
 
 **The demo, from a fresh clone** (`915fe6f`, then again after the docs fixes): every number in the README's "What
 one run looks like" matched. `scripts/demo.sh --serve-as it.lead` then undid an automatic class: all 500 grants came
@@ -176,8 +189,10 @@ back and that template switched to asking first.
 
 ## Not covered
 
-- **Three agent runs.** The model's choices vary between runs; the guarantees don't depend on them (every call is
-  checked). Three runs gave the same outcome; that is a small sample.
+- **Eight agent runs, on one seeded org.** The model's choices could vary between runs; the guarantees don't depend
+  on them (every call is checked). Eight runs (three earlier, five on `3dc40ca`) gave the same call counts, proposals,
+  routes and record size; only the summary's wording varied. That is still a small sample, all on the same seed and the same
+  model, and the model isn't told the run's date (it uses the machine's).
 - **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in ran live
   for one person named as approver; a group approver through the ID token's `groups` claim didn't (the test app has no
   groups claim filter; before a change the groups are read from Okta's API: that read ran live, but its answer wasn't
