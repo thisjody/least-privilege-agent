@@ -160,8 +160,10 @@ back and that template switched to asking first.
   replay measures how often that mattered in the past; it can't see what the logs never held.
 - **A grant an undo put back isn't proposed again.** Its age is kept (a grant's age counts from when it was first
   given, and the import keeps that date through the undo's restore), but the undo is the answer for that grant: decide
-  doesn't propose it again, and the apply engine holds one change per grant. Taking it away later is a person's call
-  in Okta. A database that re-imported after an undo before this fix keeps the undo's date for that grant.
+  doesn't propose it again (`test_an_undo_part_way_releases_the_grants_it_never_changed`), and the apply engine holds
+  one change per grant. Taking it away later is a person's call in Okta. The restore is told apart by date: an
+  assignment someone else makes within a day of the undo also keeps the old date. A database that re-imported after
+  an undo before this fix keeps the undo's date for that grant.
 - **An import running while a change is applied** can mark that grant present again until the next import.
 - **One request per person** on import; not measured on a large org.
 - **A sign-in can outlast its revocation by up to an hour**, and a copied session cookie stays valid until its hour
