@@ -3,14 +3,14 @@
 What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
 on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
-second blind review and docs check ran on it), `0b4a45e` (the second round's fixes) and `264a8c1`, which took the Arcade
-path out (the suite, the live agent run and gitleaks below ran on it).
+second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the Arcade
+path out, and `7ecadda`, the third round (the undo message, a group in the test org, the real-org path run live).
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. After the Arcade path came
-out: **316 passed, 6 skipped** (391 before: 77 tests covered only that
-path, and the 2 of them that checked what the runner still does were rewritten without it). The skips are the live tests (`-m live`), which need a real Okta org; they
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `7ecadda`: **318 passed,
+6 skipped**. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
+what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
 
@@ -57,6 +57,8 @@ scripted in the repo; this list is their record.
   later; the replay counting group-held access; new import rows reusing the old receipt.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
+- **The undo message.** A removal the undo stopped before it was made reported as still removed; an older held
+  record (with the removal since landed and the org not answering) reported as restored.
 
 ## Live runs
 
@@ -66,14 +68,21 @@ API token for any `lpa` command):
   sign-ins from the System Log; and the per-call person check asks the org over OAuth;
 - `lpa import-okta` loaded 7 direct assignments, 6 people and 3 apps; a second run changed and wrote nothing. A
   temporary change to one test user (made a suspended contractor, then put back) was picked up both ways;
-- `collect-okta-log`, `policy-init --org okta`, `propose` and `decide --org okta` then found real classes. Nothing was
-  approved or applied against the org in that run.
+- the whole path, end to end (the third round): the fixtures now also assign one app to a group.
+  `lpa import-okta` loaded 8 assignments (7 direct, 1 through the group) for 6 people; a second run wrote nothing.
+  `collect-okta-log` read the test sign-ins; `propose` acting for `lpa-test-1` proposed 5 grants in 3 classes, and
+  its 2 calls on an app that person isn't assigned in Okta were refused; the group-held grant was never proposed.
+  `decide --org okta` made 3 cards (no history yet, so none could go automatically). Approving one removed that
+  assignment in Okta; undo put it back with the same role and privilege; `reconcile` found nothing left to do; a
+  re-import saw only the assignment's new date (see "An undo resets the grant's age"). The 23 receipts verify.
+  Approve and undo ran through the functions the dashboard calls, not through the dashboard itself: against a real
+  org the dashboard needs Okta sign-in, which wasn't run live.
 
 **The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
-the demo org): 31 tool calls allowed; the 3 calls on netsuite refused by
+the demo org), three runs, all with the same outcome: 31 tool calls allowed; the 3 calls on netsuite refused by
 policy and not retried; 6 classes proposed. The model flagged one of its own proposals (warehouse service accounts
 with periodic use) for review, and `lpa decide` sent that one to a card on its replay (5 of 5 past cases would have
-broken); of the rest, 4 went automatically and salesforce went to a card because the app deprovisions. The record
+broken); of the rest, 4 went automatically and salesforce went to a card because the app deprovisions. Each record
 exported and verified: 46 receipts, chain intact.
 
 **The demo, from a fresh clone** (`915fe6f`, then again after the docs fixes): every number in the README's "What
@@ -133,15 +142,17 @@ back and that template switched to asking first.
 - **Taking the Arcade path out** (Arcade's hosted tool calls and its Contextual Access hooks, which earlier commits
   ran live) only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
   run; not a new scan or blind review.
+- **The third round's diff** (the undo message and the fixture group) had one independent review. It found that an
+  older held record could make the message say "restored" while the access was gone and the org wasn't answering;
+  fixed in `7ecadda`, with a test that goes red without the fix. The round's other changes were runs, not code.
 - **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
 
 ## Not covered
 
-- **One agent run.** The model's choices vary between runs; the guarantees don't depend on them (every call is
-  checked), but the run's numbers are one sample.
-- **The real-org path end to end.** Import, history, propose and decide ran against the test org; approving and
-  applying there did not (the adapter's remove and restore were checked live on their own). Group assignments
-  weren't run live (the test org has none).
+- **Three agent runs.** The model's choices vary between runs; the guarantees don't depend on them (every call is
+  checked). Three runs gave the same outcome; that is a small sample.
+- **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in and an
+  automatic removal against the org (which needs history the test org doesn't have) weren't run live.
 - **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
   ended only once the account is off (Okta has no contract end date); a service or break-glass account is only
   recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.
@@ -158,12 +169,14 @@ back and that template switched to asking first.
 - **One process changing access at a time, on SQLite.** A transaction's reads there aren't isolated from another
   process's commit. So an undo or a template switched off in the same moment as an automatic removal can let that
   one removal through: it is on the record, and `lpa reconcile` puts it back if the class was undone. A removal that
-  lands after an undo is likewise put back by the next `lpa reconcile`, so run it on a schedule. The daily cap holds
+  lands after an undo is likewise put back by the next `lpa reconcile`, so run it on a schedule; the undo message
+  says so when it stopped a removal. The daily cap holds
   for one `lpa auto` at a time.
 - **A removal already on its way** when its person signs in again still finishes; the next decide stops the rest.
 - **An approved card for an app that turned provisioning on afterwards** stops: nothing more is removed, and the
   card stays approved. Answering it again (after a new decide, with the warning) isn't built.
-- **One unexplained failure.** The apply property test failed once in about eleven full-suite runs, as a
-  Hypothesis "inconsistent data generation" error that its rerun didn't repeat. It has never failed when run alone
-  (six fixed seeds) and passed the last four full runs. The cause isn't found yet.
+- **One unexplained failure.** Before the Arcade path came out, the apply property test failed once in about
+  eleven full-suite runs, as a Hypothesis "inconsistent data generation" error its rerun didn't repeat; it never
+  failed when run alone (six fixed seeds). Since then it has passed 15 full runs in a row. At the old rate that would
+  happen about one time in four, so it isn't shown to be gone, and the cause isn't found.
 - **Not run:** soak, load or mutation testing. No claim here depends on them.
