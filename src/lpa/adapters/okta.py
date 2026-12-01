@@ -10,8 +10,9 @@
 - A grant this adapter changes is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
   the app user profile's ``role``; its privilege is the profile's ``privilege`` and, when that is missing or
   unknown, ``admin`` (an unknown privilege is treated as the riskiest, so it never goes automatically).
-- ``assignments`` also reads app users held only through a group (via GROUP), and ``people`` reads each person, so
-  ``importers/okta_org.py`` can load the org. remove unassigns the app user; restore re-assigns it with the exact
+- ``assignments`` also reads app users held only through a group (via GROUP) and, given a dict, the person behind
+  each one from the same pages (``expand=user``), so ``importers/okta_org.py`` loads the org in one request per 500
+  assignments; ``people`` reads a person on their own, for any page entry that came without one. remove unassigns the app user; restore re-assigns it with the exact
   prior profile. Group grants are never changed here (removing a membership removes every app the group grants):
   ``snapshot`` reports one as not a direct grant, without a request, and remove and restore refuse it.
 - 429: waits until ``X-Rate-Limit-Reset`` and retries (bounded); when ``X-Rate-Limit-Remaining`` reaches 0 it waits
@@ -59,9 +60,9 @@ _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "
                                  "PROFILE_MASTERING"})
 
 
-# The fewest scopes: okta.apps.manage (assign/unassign app users; it also covers reading apps and app users, checked
-# live 11/28), okta.logs.read (the System Log), and okta.users.read (import reads each assigned person; the gate's
-# person check looks a login up to its Okta id). The service app's admin role limits which apps it may change.
+# The fewest scopes: okta.apps.manage (assign/unassign app users; it also covers reading apps and app users, and the
+# people embedded in those pages, checked live 11/28 and 12/1), okta.logs.read (the System Log), and okta.users.read
+# (the gate's person check looks a login up to its Okta id; import reads a person on their own only as a fallback). The service app's admin role limits which apps it may change.
 SCOPES = ("okta.apps.manage", "okta.logs.read", "okta.users.read")
 
 
@@ -376,16 +377,18 @@ class OktaAdapter:
     def apps(self) -> list[str]:
         return list(self._apps)
 
-    def assignments(self) -> list[Grant]:
+    def assignments(self, people: dict[str, User] | None = None) -> list[Grant]:
         """Every app user of every configured app: a direct assignment (``scope == "USER"``) is ``okta:<app>:<user>``
         with via DIRECT; one held only through a group (``scope == "GROUP"``) is ``okta:<app>:<user>:group`` with
         via GROUP and no group named (Okta's app user does not say which group, and reading groups needs another
         scope). A user both assigned and in a group is USER in Okta. ``granted_on`` is the day the app user was
         created. Any API error raises; an entry that is not an app user object, has another scope, or has no Okta
-        user id is skipped."""
+        user id is skipped. With ``people``, each page also carries the app user's user object (``expand=user``),
+        mapped by ``person`` into ``people[user id]``; an entry without one is left out of ``people``."""
         out: list[Grant] = []
+        q = {"limit": 500, **({"expand": "user"} if people is not None else {})}   # 500: the documented maximum
         for app in self._apps:
-            for au in self._get_all(f"/api/v1/apps/{app}/users"):
+            for au in self._get_all(f"/api/v1/apps/{app}/users", q):
                 if not isinstance(au, dict):
                     continue
                 uid, scope = au.get("id"), au.get("scope")
@@ -398,6 +401,9 @@ class OktaAdapter:
                 except ValueError:
                     on = None
                 direct = scope == "USER"
+                emb = (au.get("_embedded") or {}).get("user") if isinstance(au.get("_embedded"), dict) else None
+                if people is not None and emb is not None:
+                    people[uid] = person(emb, uid)
                 out.append(Grant(id=f"okta:{app}:{uid}" + ("" if direct else ":group"), user=uid, app=app,
                                  permset=str(prof.get("role") or "assigned"), privilege=priv,
                                  via="DIRECT" if direct else "GROUP", granted_on=on))
