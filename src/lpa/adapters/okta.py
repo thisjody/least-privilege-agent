@@ -418,6 +418,15 @@ class OktaAdapter:
         return [person(self._request("GET", f"{self._origin}/api/v1/users/{_id(u, 'user id')}").json(), u)
                 for u in sorted(set(ids))]
 
+    def person_now(self, uid: str) -> tuple[bool, tuple[str, ...]]:
+        """Whether this person's account is on (as ``person`` reads it) and the names of their groups, read now. The
+        dashboard asks before every change a signed-in person makes. Any API error raises."""
+        uid = _id(uid, "user id")
+        on = person(self._request("GET", f"{self._origin}/api/v1/users/{uid}").json(), uid).active
+        names = [g.get("profile", {}).get("name") for g in self._get_all(f"/api/v1/users/{uid}/groups")
+                 if isinstance(g, dict) and isinstance(g.get("profile"), dict)]
+        return on, tuple(n for n in names if isinstance(n, str))
+
     def usage(self, since: datetime, until: datetime) -> list[tuple[str, str, date]]:
         """(user, app, day) for every successful single sign-on to a configured app in the System Log window. A
         failed, denied or challenged sign-on (``outcome.result`` other than SUCCESS) is not use."""

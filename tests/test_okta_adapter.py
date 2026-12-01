@@ -62,6 +62,21 @@ def test_page_limit_is_kept_outside_the_import():
     assert all("limit=3" in p for m, p in fake.requests)
 
 
+def test_person_now_reads_the_account_and_every_group_page():
+    """What the dashboard asks before each change: the account on or off (as import reads it), and all groups."""
+    fake, clock = org(page_size=2)
+    fake.seed_user("00u1", "ACTIVE")
+    fake.groups["00u1"] = ["Everyone", "eng", "iam-approvers"]          # two pages
+    fake.seed_user("00u2", "SUSPENDED")
+    a = adapter(fake, clock)
+    assert a.person_now("00u1") == (True, ("Everyone", "eng", "iam-approvers"))
+    assert a.person_now("00u2")[0] is False
+    with pytest.raises(OktaError):
+        a.person_now("00u404")                                           # no such person is an error, not a no
+    with pytest.raises(ValueError):
+        a.person_now("../apps")
+
+
 def test_unknown_privilege_is_treated_as_admin():
     fake, clock = org(n=0)
     fake.seed_app_user("0oa1", "00u5", {"role": "ops"})

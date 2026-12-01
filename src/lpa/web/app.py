@@ -23,6 +23,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -39,10 +40,10 @@ log = logging.getLogger("lpa.web")
 HERE = Path(__file__).parent
 SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
-SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active: then Okta is asked again (and the groups re-read)
+SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active; Okta is also asked about the person before each change
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
-CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (another server signed it)
+CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (after a small step back)
 ANSWERS = ("approved", "approved_except", "rejected")
 RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
 REASON = {"unused": "haven't used it in {w} days",
@@ -165,7 +166,7 @@ def is_approver(t: Template | None, user: str, groups: tuple[str, ...] = ()) -> 
     return hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
 
 
-MAX_GROUPS = 200   # kept from the groups claim at sign-in; the session cookie stays small
+MAX_GROUPS = 200   # kept from the groups claim at sign-in, or Okta's answer before a change; the cookie stays small
 
 
 def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) -> dict:
@@ -193,6 +194,13 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     jenv = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(default=True))
     jenv.filters["plural"] = _plural
 
+    if oidc is not None and not callable(getattr(adapter, "person_now", None)):
+        raise RuntimeError("Okta sign-in asks Okta about the person before every change: serve with --org okta.")
+    # The sign-ins this process made: session id -> sign-in time. A cookie counts only while its id is here, so
+    # sign-out (or a restart) ends every copy of it. Held in memory: the dashboard runs as one process.
+    live: dict[str, int] = {}
+    live_lock = threading.Lock()
+
     if oidc is not None:
         host = urlsplit(os.environ.get("LPA_BASE_URL", "").strip()).hostname
         if not host:
@@ -204,15 +212,41 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     def who(request: Request) -> str:
         if dev_user:
             return dev_user
-        u, at = request.session.get("user"), request.session.get("at")
-        if u and isinstance(at, int) and -CLOCK_SKEW <= _now() - at <= SIGN_IN_FOR:
+        u, at, sid = request.session.get("user"), request.session.get("at"), request.session.get("sid")
+        with live_lock:
+            known = isinstance(sid, str) and sid in live
+        if u and known and isinstance(at, int) and -CLOCK_SKEW <= _now() - at <= SIGN_IN_FOR:
             return u
-        if u:   # expired: sign in again, which asks Okta (and re-reads the groups)
-            request.session.clear()
+        if u:   # expired or ended: sign in again, which asks Okta (and re-reads the groups)
+            end(request)
         raise HTTPException(303, headers={"Location": "/login"})
 
+    def end(request: Request) -> None:
+        with live_lock:
+            live.pop(request.session.get("sid"), None)
+        request.session.clear()
+
+    async def confirmed(request: Request) -> Any:
+        """For a change, after the form's CSRF check: ask Okta now whether the signed-in person's account is on, and
+        take their groups from that answer. Revoking someone in Okta stops their next change, not their next sign-in.
+        Returns the checked form. The Okta call runs off the event loop, so a slow Okta stalls only this request."""
+        who(request)
+        form = await checked_form(request)
+        if dev_user:
+            return form
+        try:
+            on, member_of = await run_in_threadpool(adapter.person_now, request.session.get("sub"))
+        except Exception as e:  # noqa: BLE001 - fail closed
+            log.warning("could not confirm the signed-in person with Okta: %s", _one_line(f"{type(e).__name__}: {e}"))
+            raise HTTPException(503, "Okta could not confirm your sign-in just now. Nothing was changed.") from None
+        if not on:
+            end(request)
+            raise HTTPException(403, "Your Okta account is off. Nothing was changed.")
+        request.session["groups"] = list(member_of[:MAX_GROUPS])
+        return form
+
     def groups(request: Request) -> tuple[str, ...]:
-        """The signed-in person's Okta groups, from the ID token at sign-in."""
+        """The signed-in person's Okta groups: from the ID token at sign-in, then from Okta before each change."""
         if dev_user:
             return dev_groups
         g = request.session.get("groups")
@@ -266,7 +300,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     async def answer(request: Request) -> Response:
         user = who(request)
-        form = await checked_form(request)
+        form = await confirmed(request)
         cid, ans = field(form, "class_id"), field(form, "answer")
         if ans not in ANSWERS:
             raise HTTPException(400, "Unknown answer.")
@@ -294,7 +328,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         apply = importlib.import_module("lpa.apply")
         failed = False
         # A named approver: the template's own spelling, which apply compares exactly. A group: the person, and the
-        # groups their sign-in carried, which apply checks against the template again.
+        # groups Okta just gave for them, which apply checks against the template again.
         extra = {"groups": groups(request)} if approver_group(t.approver) else {}
         try:
             apply.approve(eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
@@ -334,7 +368,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     async def undo(request: Request) -> Response:
         user = who(request)
-        form = await checked_form(request)
+        form = await confirmed(request)
         cid = field(form, "class_id")
         with eng.connect() as c:
             exists = c.execute(select(store.classes.c.id).where(store.classes.c.id == cid)).scalar()
@@ -383,7 +417,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     async def save_template(request: Request) -> Response:
         user = who(request)
-        form = await checked_form(request)
+        form = await confirmed(request)
         permset = field(form, "permset")
         try:
             pct = float(field(form, "threshold"))
@@ -470,19 +504,22 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if dev_user or "oidc" not in request.session:
             return back("/cards")   # no sign-in in progress: leave the session as it is
         try:
-            user, member_of = oidc.finish(request.session, dict(request.query_params))
+            user, member_of, sub = oidc.finish(request.session, dict(request.query_params))
         except SignInError as e:
             log.warning("sign-in refused: %s", _one_line(str(e)))
             return render(request, "signed_out.html", 403, message="Sign-in was refused. Try again.")
-        request.session.clear()
-        request.session["user"] = user
-        request.session["groups"] = list(member_of[:MAX_GROUPS])
-        request.session["at"] = int(_now())
+        end(request)
+        now, sid = int(_now()), secrets.token_urlsafe(32)
+        with live_lock:
+            for old in [k for k, t in live.items() if now - t > SIGN_IN_FOR + CLOCK_SKEW]:
+                del live[old]
+            live[sid] = now
+        request.session.update(user=user, sub=sub, groups=list(member_of[:MAX_GROUPS]), at=now, sid=sid)
         return back("/cards")
 
     async def logout(request: Request) -> Response:
         await checked_form(request)
-        request.session.clear()
+        end(request)
         return render(request, "signed_out.html", user=None, message="You're signed out.")
 
     routes = [Route("/", home), Route("/cards", cards), Route("/cards/answer", answer, methods=["POST"]),

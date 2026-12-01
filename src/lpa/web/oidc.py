@@ -89,9 +89,9 @@ class OktaOIDC:
                        "code_challenge_method": "S256"})
         return f"{self.meta()['authorization_endpoint']}?{q}"
 
-    def finish(self, session: dict, params: dict) -> tuple[str, tuple[str, ...]]:
-        """Check the callback, trade the code for tokens, verify the ID token, and return who signed in and their
-        Okta groups (the ``groups`` claim; empty if the app sends none)."""
+    def finish(self, session: dict, params: dict) -> tuple[str, tuple[str, ...], str]:
+        """Check the callback, trade the code for tokens, verify the ID token, and return who signed in, their Okta
+        groups (the ``groups`` claim; empty if the app sends none) and their Okta user id (``sub``)."""
         pending = session.pop("oidc", None)
         if not isinstance(pending, dict):
             raise SignInError("no sign-in was in progress")
@@ -124,4 +124,4 @@ class OktaOIDC:
         who = claims.get("preferred_username") or claims.get("email") or claims["sub"]
         g = claims.get("groups")
         member_of = tuple(x for x in g if isinstance(x, str)) if isinstance(g, list) else ()
-        return str(who), member_of
+        return str(who), member_of, str(claims["sub"])
