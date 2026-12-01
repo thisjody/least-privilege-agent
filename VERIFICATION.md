@@ -34,6 +34,11 @@ scripted in the repo; this list is their record.
 - **Okta.** Routing skips the provisioning branch; missing `features` read as off; provisioning left out of the
   evidence hash; an unread app read as off; wrong token `aud`; no early token refresh; no refresh on 401;
   redirects followed; fixed `jti`; one-hour `exp`; unusable `expires_in` accepted; failed sign-ins counted as use.
+  The person check's token (caveat round): the old retrying fetch (a slow token endpoint held the call, then
+  answered yes); a failed early renewal raised instead of keeping the token; a renewal given the whole budget; no
+  minute's wait after a failed renewal; the GET not re-checking the budget after a token fetch.
+- **Okta import cost** (caveat round): the old per-person reads (3,020 requests where 8 do, on the 3,000-person test); no
+  fallback for a page entry without its person; an embedded person not checked against the app user's id.
 - **Okta import.** A gone assignment deleted instead of marked; an in-flight change not skipped; a run with no change
   still writing a receipt; an unchanged grant rewritten; the watched-app filter dropped; errors reading people
   swallowed; an app 404 read as nobody assigned; only the first page read; a group assignment taken as direct; a
@@ -134,9 +139,13 @@ back and that template switched to asking first.
   write lock for the whole of each transaction caused more than it fixed (calls were refused while Okta was
   being read; other writers failed at once), so that change was taken out and the claim narrowed instead. Its other
   findings are narrowed below, apart from one display fix (a removal still held showed on its card as already
-  made). One finding is narrowed rather than fixed: the Okta person check's
-  2 s budget doesn't cover getting a fresh OAuth token (about once an hour); a slow refresh can hold that one call
-  for up to the adapter's 15 s timeout, and one that fails is a no.
+  made). One finding was narrowed then, and is fixed since (`29c97ac`): the Okta person check's 2 s budget didn't
+  cover getting a fresh OAuth token. The check now renews its token in the token's last five minutes with one try
+  on half the budget, keeping the token it has if that try is slow or fails (and trying again a minute later), and
+  with no usable token (idle for an hour) makes one try on what is left of the budget, with no retries: a token
+  endpoint that doesn't answer is a no within the budget, not a 15 s hold. As for the rest of the check, the budget
+  bounds each connect and each read, not the wall clock: a server that sends its answer a byte at a time can run
+  past it, and that case isn't tested.
 - **Docs against a fresh clone** (`915fe6f`, then `99b7eb4`; the second found three small mismatches, fixed): every number matched; four places a new reader would get stuck (uv
   on the PATH, the undo step's user, the offline check reading an empty record, settings never named) are fixed.
 - **Taking the Arcade path out** (Arcade's hosted tool calls and its Contextual Access hooks, which earlier commits
@@ -160,7 +169,15 @@ back and that template switched to asking first.
   replay measures how often that mattered in the past; it can't see what the logs never held.
 - **An undo resets the grant's age.** The restored assignment is new in Okta, so it isn't called unused for 90 days.
 - **An import running while a change is applied** can mark that grant present again until the next import.
-- **One request per person** on import; not measured on a large org.
+- **Import cost, measured on the fake, not on a large real org.** People come embedded in the assignment pages
+  (`expand=user`, 500 a page; `dfdf636`), so an import is one request per 500 assignments. Against the fake with
+  the test org's own per-endpoint limits (50 a minute for app-user pages, 1000 for user reads): 10,000 people and
+  17,000 assignments over 3 apps took 34 requests and no rate-limit wait (before: 10,085 requests and 600 s of
+  waiting); 2,000 people took 7 (before: 2,017 and 60 s). Live on the test org the import made 4 requests, loaded the
+  same 8 assignments and 6 people, and the embedded people matched a per-person read field for field; with pages
+  forced down to 2, Okta's next links kept `expand=user` and every later page carried its people. The fake's
+  requests take no time, so real wall time at that size isn't measured; a page Okta sends without the person falls
+  back to one read for that person.
 - **A sign-in can outlast its revocation by up to an hour**, and a copied session cookie stays valid until its hour
   is up. **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
   later (`lpa verify` checks everything, every time).

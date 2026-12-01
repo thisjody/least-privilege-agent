@@ -244,6 +244,19 @@ def test_okta_uses_one_deadline_and_never_retries():
     assert len(seen) == 1 and seen[0].extensions["timeout"]["read"] <= 0.5
 
 
+def test_okta_a_token_fetch_spends_from_the_same_budget():
+    seen: list = []
+
+    def slow_headers(left):
+        time.sleep(0.15)                                              # a token fetch that used up the budget
+        return {"Authorization": "SSWS tok", "Accept": "application/json"}
+    p = okta({f"/api/v1/apps/{APP}/users/{UID}": httpx.Response(200, json={"id": UID})}, seen, timeout=0.1)
+    p._auth = slow_headers
+    with pytest.raises(TimeoutError):
+        p.may_use(UID, APP)
+    assert seen == []                                                 # no GET once the budget is gone
+
+
 def test_okta_url_must_be_a_bare_https_origin():
     for bad in ("http://lpa.okta.test", "https://lpa.okta.test/api", "https://u:p@lpa.okta.test"):
         with pytest.raises(ValueError):

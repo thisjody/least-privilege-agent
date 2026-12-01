@@ -56,6 +56,12 @@ def test_lists_direct_grants_across_pages():
     assert len(pages) == 4 and any("after=" in p for p in pages)
 
 
+def test_page_limit_is_kept_outside_the_import():
+    fake, clock = org(page_size=500)
+    adapter(fake, clock, page_limit=3).list_grants()
+    assert all("limit=3" in p for m, p in fake.requests)
+
+
 def test_unknown_privilege_is_treated_as_admin():
     fake, clock = org(n=0)
     fake.seed_app_user("0oa1", "00u5", {"role": "ops"})
@@ -446,7 +452,7 @@ def test_person_check_with_no_usable_token_tries_once_within_its_budget():
     fake.timeout("POST", "/oauth2/v1/token", committed=False)          # a token endpoint too slow to answer
     p = person_check(a, [])
     t0 = time.monotonic()
-    with pytest.raises(Exception):
+    with pytest.raises(OktaError):
         p.may_use("00u1", "0oa1")                                     # no token at all: a no, and a fast one
     assert len(token_posts(fake)) == 1 and clock.now() == 1_800_000_060.0   # one try, no backoff sleeps
     [i] = token_posts(fake)
@@ -468,8 +474,12 @@ def test_person_check_renews_the_token_early_and_a_failed_renewal_keeps_the_old_
     [_, i] = token_posts(fake)
     connect, read = fake.timeouts[i]
     assert connect + read <= 1.0                                      # a renewal gets half the budget at most
-    assert p.may_use("00u1", "0oa1") is True and used[-1] != first    # renewed on the next call
-    clock.sleep(299)                                                  # the old token is dead; the new one is not
+    clock.sleep(59)
+    assert p.may_use("00u1", "0oa1") is True and used[-1] == first    # no new try for a minute after a failed one
+    assert len(token_posts(fake)) == 2
+    clock.sleep(1)
+    assert p.may_use("00u1", "0oa1") is True and used[-1] != first    # then renewed
+    clock.sleep(240)                                                  # the old token is dead; the new one is not
     assert p.may_use("00u1", "0oa1") is True and len(token_posts(fake)) == 3
 
 

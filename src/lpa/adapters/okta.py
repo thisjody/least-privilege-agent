@@ -215,7 +215,7 @@ class OktaAdapter:
 
         With ``budget`` (seconds, the person check's time left) a token is never fetched at more than that cost: in
         a token's last five minutes (or last half, if it is short-lived) one try with half the budget renews it, and
-        if that try is slow or fails the token still held is used; only with no token usable for another minute is
+        if that try is slow or fails the token still held is used and the next try waits a minute; only with no token usable for another minute is
         there one try with the whole budget, and its failure raises (the check is a no). No retries, no waiting."""
         if budget is None or not self._service_app:
             return self._headers()
@@ -225,8 +225,8 @@ class OktaAdapter:
         elif now >= self._access[2]:
             try:
                 self._access = self._fetch_token(budget / 2)
-            except OktaError:
-                pass   # keep the token we have; the next check tries again
+            except OktaError:   # keep the token we have; try again in a minute, so an outage costs one check a minute
+                self._access = (self._access[0], self._access[1], now + 60)
         return {"Authorization": f"Bearer {self._access[0]}", "Accept": "application/json"}
 
     def _headers(self) -> dict[str, str]:
@@ -386,7 +386,7 @@ class OktaAdapter:
         user id is skipped. With ``people``, each page also carries the app user's user object (``expand=user``),
         mapped by ``person`` into ``people[user id]``; an entry without one is left out of ``people``."""
         out: list[Grant] = []
-        q = {"limit": 500, **({"expand": "user"} if people is not None else {})}   # 500: the documented maximum
+        q = {"limit": 500, "expand": "user"} if people is not None else None   # 500: the documented maximum
         for app in self._apps:
             for au in self._get_all(f"/api/v1/apps/{app}/users", q):
                 if not isinstance(au, dict):
