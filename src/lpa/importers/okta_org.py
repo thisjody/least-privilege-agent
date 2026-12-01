@@ -14,11 +14,17 @@
   Okta no longer has is marked not present, never deleted, and one Okta has again is marked present. A grant whose
   apply or undo is in flight is left alone (``lpa reconcile`` owns it). A run that changes nothing writes nothing,
   not even a receipt.
+- **An undo keeps the grant's age.** A grant's age counts from when it was first given. An undo puts the same grant
+  back, but Okta dates the restored assignment the day of the undo, so for a grant our record shows restored, a date
+  from Okta that falls between the undo's intent and done receipts (a day either side, for clock skew) is the undo's
+  own and the stored date is kept. An assignment made again later, outside the undo, takes Okta's date.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select, update
@@ -31,6 +37,29 @@ from lpa.receipts import Chain, canonical
 SYSTEM = {"user": "system", "agent": "lpa"}
 SUBJECT = "okta-org:import"
 _CHUNK = 500
+
+
+def _restored(c, gids: list[str]) -> dict[str, tuple[date, date]]:
+    """For each grant an undo put back: the days of its undo_intent and undo_done receipts."""
+    CH, R = store.changes.c, store.receipts.c
+    rows = []
+    for cond in _in(CH.grant_id, gids):
+        rows += c.execute(select(CH.grant_id, CH.undo_intent, CH.undo_done)
+                          .where(cond, CH.undo_done.isnot(None))).all()
+    ids = [i for _, ui, ud in rows for i in (ui, ud)]
+    at: dict[str, date] = {}
+    for cond in _in(R.id, ids):
+        for rid, doc in c.execute(select(R.id, R.doc).where(cond)):
+            at[rid] = date.fromisoformat(json.loads(doc)["body"]["at"][:10])
+    return {gid: (at[ui], at[ud]) for gid, ui, ud in rows if ui in at and ud in at}
+
+
+def _kept_date(stored: date | None, okta: date | None, undo: tuple[date, date] | None) -> date | None:
+    """The grant's date: Okta's, unless Okta's is the undo's own restore of a grant we already dated."""
+    if undo is None or stored is None or okta is None:
+        return okta
+    lo, hi = undo[0] - timedelta(days=1), undo[1] + timedelta(days=1)
+    return stored if lo <= okta <= hi and stored < okta else okta
 
 
 class ImportFailed(Exception):
@@ -67,6 +96,7 @@ def import_org(eng: Engine, chain: Chain, adapter: Any) -> dict[str, Any]:
             select(store.grants).where(G.app.in_(apps), G.id.like("okta:%"))).mappings()}
         busy = set(c.execute(select(CH.grant_id).where(or_(
             CH.done.is_(None), CH.undo_intent.isnot(None) & CH.undo_done.is_(None)))).scalars())
+        undone = _restored(c, sorted(by_id))
         for gid in sorted(set(by_id) | set(have_g)):
             if gid in busy:
                 stats["left_in_flight"] += 1
@@ -77,8 +107,9 @@ def import_org(eng: Engine, chain: Chain, adapter: Any) -> dict[str, Any]:
                     c.execute(update(store.grants).where(G.id == gid).values(present=False))
                     stats["grants_gone"] += 1
                 continue
+            on = _kept_date(cur["granted_on"] if cur else None, g.granted_on, undone.get(gid))
             row = dict(user=g.user, app=g.app, permset=g.permset, privilege=g.privilege, via=g.via, grp=g.group,
-                       granted_on=g.granted_on, present=True)
+                       granted_on=on, present=True)
             if cur is None:
                 c.execute(store.grants.insert().values(id=gid, **row))
                 stats["grants_added"] += 1

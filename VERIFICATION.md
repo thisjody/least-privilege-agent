@@ -158,7 +158,10 @@ back and that template switched to asking first.
   recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.
 - **Usage is sign-ins.** Access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The
   replay measures how often that mattered in the past; it can't see what the logs never held.
-- **An undo resets the grant's age.** The restored assignment is new in Okta, so it isn't called unused for 90 days.
+- **A grant an undo put back isn't proposed again.** Its age is kept (a grant's age counts from when it was first
+  given, and the import keeps that date through the undo's restore), but the undo is the answer for that grant: decide
+  doesn't propose it again, and the apply engine holds one change per grant. Taking it away later is a person's call
+  in Okta. A database that re-imported after an undo before this fix keeps the undo's date for that grant.
 - **An import running while a change is applied** can mark that grant present again until the next import.
 - **One request per person** on import; not measured on a large org.
 - **A sign-in can outlast its revocation by up to an hour**, and a copied session cookie stays valid until its hour

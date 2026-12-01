@@ -14,12 +14,12 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import select
 
 from okta_fake import FakeClock, OktaFake
-from lpa import cli, rules, store
+from lpa import apply, cli, rules, store
 from lpa.adapters.base import AdapterError
 from lpa.adapters.okta import SCOPES, OktaAdapter, OktaError, ServiceApp, person
 from lpa.importers import okta_org, okta_syslog
 from lpa.importers.okta_org import import_org
-from lpa.models import Grant
+from lpa.models import Grant, Template
 from lpa.receipts import Chain, Signer, load_public_key, verify
 
 TODAY = date(2026, 11, 28)
@@ -203,6 +203,56 @@ def test_a_grant_with_a_change_in_flight_is_left_alone(eng, chain):
     del fake.app_users[A1]["00u3"]
     got = import_org(eng, chain, a)
     assert grants(eng)[gid]["present"] is True and got["left_in_flight"] == 1 and got["unchanged"] is True
+
+
+def _remove_then_undo(eng, fake, clock, gid, *, days_between=2):
+    """Remove one Okta grant through the apply engine (an automatic class), wait, then undo it. The receipts' clock
+    is the fake org's, so the undo's dates and the restored assignment's Okta date agree as they would live."""
+    clock.t = NOW.timestamp()
+    ch = Chain(eng, Signer.generate(), clock=lambda: datetime.fromtimestamp(clock.now(), timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    a = adapter(fake, clock)
+    import_org(eng, ch, a)
+    cid = f"{A1}|editor|unused"
+    with store.tx(eng) as c:
+        store.put_template(c, Template("editor", "ann", auto=True, threshold=0.1, ceiling="MED"))
+        store.put_app(c, A1, provisioning=False)
+        c.execute(store.classes.insert().values(id=cid, severity="MED", grant_ids=json.dumps([gid]), replay_k=0,
+                                                replay_n=10, days_seen=365, route="auto", why="test",
+                                                state="pending", evidence_hash="h"))
+    apply.run_auto(eng, ch, a, today=TODAY)
+    assert grants(eng)[gid]["present"] is False
+    clock.sleep(days_between * 86400)
+    assert apply.undo(eng, ch, a, class_id=cid, by="ann")["restored"] == 1
+    return ch, a
+
+
+def test_an_undo_keeps_the_grants_original_date(eng):
+    """The undo puts the same grant back. Okta dates the restored assignment the day of the undo; the import keeps
+    the date the grant was first given, so the grant's age (and the replay's past cases) don't start over."""
+    fake, clock = world()
+    gid = f"okta:{A1}:00u2"
+    ch, a = _remove_then_undo(eng, fake, clock, gid)
+    assert fake.created[(A1, "00u2")].startswith("2026-11-30")      # Okta's view: a new assignment
+    got = import_org(eng, ch, a)
+    g = grants(eng)[gid]
+    assert g["present"] is True and g["granted_on"] == date(2025, 1, 15), g
+    assert not rules.too_young(g["granted_on"], date(2026, 12, 1), 90)
+    assert got["unchanged"] is True                                   # nothing differs from what we hold
+    assert import_org(eng, ch, a)["unchanged"] is True
+
+
+def test_a_later_reassignment_by_someone_else_takes_oktas_date(eng):
+    """Only the assignment our undo made keeps the old date. One made again later, outside the undo, is new."""
+    fake, clock = world()
+    gid = f"okta:{A1}:00u2"
+    ch, a = _remove_then_undo(eng, fake, clock, gid)
+    import_org(eng, ch, a)
+    del fake.app_users[A1]["00u2"]
+    import_org(eng, ch, a)
+    fake.seed_app_user(A1, "00u2", {"role": "editor", "privilege": "write"}, created="2026-12-20T08:00:00.000Z")
+    got = import_org(eng, ch, a)
+    assert grants(eng)[gid]["granted_on"] == date(2026, 12, 20) and got["grants_back"] == 1
 
 
 def test_other_sources_grants_are_never_touched(eng, chain):
