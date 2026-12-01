@@ -10,15 +10,22 @@ Modelled, because the real service does it and a client must survive it:
   Okta, a ``.manage`` scope also allows the matching reads.
   Anything else is 401 E0000011. ``token_redirect`` makes the token endpoint answer 302 to another host.
 - Rate limits: a per-endpoint-family budget per 60 s window, with ``X-Rate-Limit-*`` headers. Over budget: 429
-  E0000047. ``throttle_next(n)`` forces the next n requests to 429.
+  E0000047. ``throttle_next(n)`` forces the next n requests to 429. ``family_limits`` ({"GET users": 600, ...})
+  gives a family its own budget, as Okta does per endpoint
+  (https://developer.okta.com/docs/reference/rl-global-mgmt/).
 - Pagination: ``limit`` (capped at ``max_limit``) and an opaque ``after`` cursor announced in a ``Link`` header.
 - Error bodies ``{errorCode, errorSummary, ...}``; unassigning an absent app user is 404 E0000007.
 - Lost responses: ``drop_response(method, path)`` commits server-side, then drops the connection.
-  ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted.
+  ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted (the token endpoint too:
+  ``timeout("POST", "/oauth2/v1/token", False)`` is a token endpoint too slow to answer). ``timeouts`` records the
+  timeout each request was sent with.
 - System Log: ``sso(user, app, published)`` adds a sign-on event; ``events`` records every effective change.
 - Users: ``GET /api/v1/users/{id}`` (``okta.users.read``) returns the user object: ``status`` and ``profile``, set
   with ``seed_user``; a user only seeded as an app user is ACTIVE with a bare profile. Unknown id: 404 E0000007.
-- App users carry ``scope`` (USER direct, GROUP through a group) and ``created``.
+- App users carry ``scope`` (USER direct, GROUP through a group) and ``created``. Listing them with
+  ``expand=user`` embeds each one's user object in ``_embedded.user``, needing only ``okta.apps.read``
+  (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/applicationusers/other/listapplicationusers;
+  checked live 12/1: the embedded user equals ``GET /api/v1/users/{id}``'s, and comes without ``okta.users.read``).
 - App objects: ``GET /api/v1/apps/{id}`` carries ``features``, the app's enabled provisioning features
   (``set_features(app, [...])``; ``None`` leaves the field out, as an unreadable answer).
 """
@@ -83,10 +90,12 @@ def _b64d(s: str) -> bytes:
 
 class OktaFake(BaseAdapter):
     def __init__(self, *, token: str, clock: FakeClock, base_url: str = "https://fake.okta.test",
-                 rate_limit: int = 100, page_size: int = 200, max_limit: int = 500) -> None:
+                 rate_limit: int = 100, page_size: int = 200, max_limit: int = 500,
+                 family_limits: dict[str, int] | None = None) -> None:
         super().__init__()
         self.token, self.clock, self.base_url = token, clock, base_url.rstrip("/")
         self.rate_limit, self.page_size, self.max_limit = rate_limit, page_size, max_limit
+        self.family_limits = dict(family_limits or {})
         self.users: set[str] = set()
         self.people: dict[str, dict] = {}                 # uid -> {"status", "profile"} (seed_user)
         self.created: dict[tuple[str, str], str] = {}     # (app, uid) -> when the app user was created
@@ -102,6 +111,7 @@ class OktaFake(BaseAdapter):
         self.requests: list[tuple[str, str]] = []
         self.seen_auth_hosts: list[str] = []
         self.hosts: list[str] = []                                 # the host of every request received
+        self.timeouts: list[object] = []                           # the client's timeout on every request
         self._seq = 0
         self.clients: dict[str, tuple[object, set[str]]] = {}    # client id -> (public key, granted scopes)
         self.tokens: dict[str, tuple[float, set[str]]] = {}      # access token -> (expires at, scopes)
@@ -171,11 +181,15 @@ class OktaFake(BaseAdapter):
         path = u.path
         self.requests.append((request.method, path + (f"?{u.query}" if u.query else "")))
         self.hosts.append(u.netloc)
+        self.timeouts.append(timeout)
         if request.headers.get("Authorization"):
             self.seen_auth_hosts.append(u.netloc)
         if f"{u.scheme}://{u.netloc}" != self.base_url:
             raise requests.exceptions.ConnectionError(f"fake: unknown host {u.netloc}")
         if request.method == "POST" and path == "/oauth2/v1/token":
+            if ("POST", path, False) in self._timeouts:
+                self._timeouts.remove(("POST", path, False))
+                raise requests.exceptions.ReadTimeout("fake: the token endpoint did not answer in time")
             return self._token(request)
         auth = request.headers.get("Authorization", "")
         scopes: set[str] | None = None                        # None: SSWS, every scope
@@ -199,15 +213,16 @@ class OktaFake(BaseAdapter):
         if ws != start:
             ws, used = start, 0
         reset = ws + 60
-        if self._throttle > 0 or used >= self.rate_limit:
+        limit = self.family_limits.get(family, self.rate_limit)
+        if self._throttle > 0 or used >= limit:
             self._throttle = max(0, self._throttle - 1)
             return self._err(request, 429, "E0000047", rl={
-                "X-Rate-Limit-Limit": str(self.rate_limit), "X-Rate-Limit-Remaining": "0",
+                "X-Rate-Limit-Limit": str(limit), "X-Rate-Limit-Remaining": "0",
                 "X-Rate-Limit-Reset": str(reset)})
         used += 1
         self._windows[family] = (ws, used)
-        rl = {"X-Rate-Limit-Limit": str(self.rate_limit),
-              "X-Rate-Limit-Remaining": str(max(0, self.rate_limit - used)), "X-Rate-Limit-Reset": str(reset)}
+        rl = {"X-Rate-Limit-Limit": str(limit),
+              "X-Rate-Limit-Remaining": str(max(0, limit - used)), "X-Rate-Limit-Reset": str(reset)}
         q = {k: v[-1] for k, v in parse_qs(u.query).items()}
         body = json.loads(request.body) if request.body else None
         if (request.method, path, False) in self._timeouts:
@@ -308,6 +323,9 @@ class OktaFake(BaseAdapter):
         if app not in self.app_users:
             return self._err(req, 404, "E0000007", f"{app} (App)", rl)
         items = [self._obj(app, uid, a) for uid, a in sorted(self.app_users.get(app, {}).items())]
+        if q.get("expand") == "user":
+            for it in items:
+                it["_embedded"] = {"user": self._user(it["id"])}
         return self._page(req, rl, q, items)
 
     def _h_get_app_user(self, req, rl, q, body, app, uid):
@@ -341,12 +359,15 @@ class OktaFake(BaseAdapter):
         self.events.append({"eventType": "application.user_membership.remove", "app": app, "user": uid})
         return self._resp(req, 204, None, rl)
 
+    def _user(self, uid: str) -> dict:
+        p = self.people.get(uid, {"status": "ACTIVE", "profile": {}})
+        return {"id": uid, "status": p["status"], "created": "2024-06-01T00:00:00.000Z",
+                "profile": {"login": f"{uid}@example.test", **copy.deepcopy(p["profile"])}}
+
     def _h_get_user(self, req, rl, q, body, uid):
         if uid not in self.users:
             return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
-        p = self.people.get(uid, {"status": "ACTIVE", "profile": {}})
-        return self._resp(req, 200, {"id": uid, "status": p["status"], "created": "2024-06-01T00:00:00.000Z",
-                                     "profile": {"login": f"{uid}@example.test", **copy.deepcopy(p["profile"])}}, rl)
+        return self._resp(req, 200, self._user(uid), rl)
 
     def _h_get_app(self, req, rl, q, body, app):
         if app not in self.app_users:

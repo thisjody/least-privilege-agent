@@ -149,6 +149,63 @@ def test_usage_from_the_log_joins_and_the_rules_see_each_reason(eng, chain):
     #                                                00u7 holds A1 only through a group, so it is never proposed
 
 
+# ---- requests per import (VERIFICATION caveat 15) ----------------------------------------------------------------
+
+def without_embedded_user(fake, uid):
+    """Okta always embeds the user it was asked to; this strips one, to drive the importer's fallback."""
+    h = fake._h_app_users
+
+    def strip(req, rl, q, body, app):
+        r = h(req, rl, q, body, app)
+        page = r.json() if r.status_code == 200 else None
+        if isinstance(page, list):
+            for it in page:
+                if it.get("id") == uid:
+                    it.pop("_embedded", None)
+            r._content = json.dumps(page).encode()
+        return r
+    fake._h_app_users = strip
+
+
+def test_people_come_embedded_in_the_assignment_pages_not_one_request_each(eng, chain):
+    fake, clock = world()
+    got = import_org(eng, chain, adapter(fake, clock))
+    assert got["people"] == 8 and users(eng)["00u3"]["active"] is False
+    assert not [p for m, p in fake.requests if p.startswith("/api/v1/users/")]      # no request per person
+    pages = [p for m, p in fake.requests if p.startswith("/api/v1/apps/")]
+    assert pages and all("expand=user" in p for p in pages)
+
+
+def test_a_large_org_costs_pages_not_people(eng, chain):
+    clock = FakeClock()
+    fake = OktaFake(token=TOKEN, clock=clock, base_url=BASE, family_limits={"GET apps": 50, "GET users": 600})
+    for i in range(3000):
+        fake.seed_user(f"00u{i}", "SUSPENDED" if i % 50 == 0 else "ACTIVE", {"userType": "Employee"})
+        fake.seed_app_user(A1, f"00u{i}", {"role": "editor", "privilege": "write"}, created=OLD)
+        if i % 3 == 0:
+            fake.seed_app_user(A2, f"00u{i}", {"role": "viewer", "privilege": "read"}, created=OLD)
+    got = import_org(eng, chain, adapter(fake, clock))
+    assert (got["assignments"], got["people"], got["accounts_off"]) == (4000, 3000, 60)
+    assert len(fake.requests) == 6 + 2           # 3000 / 500 pages for one app, 1000 / 500 for the other
+
+
+def test_an_app_user_without_its_user_falls_back_to_reading_the_person(eng, chain):
+    fake, clock = world()
+    without_embedded_user(fake, "00u8")
+    assert import_org(eng, chain, adapter(fake, clock))["people"] == 8
+    assert [p for m, p in fake.requests if p.startswith("/api/v1/users/")] == ["/api/v1/users/00u8"]
+    assert users(eng)["00u8"]["kind"] == "break_glass"
+
+
+def test_an_embedded_user_naming_someone_else_is_an_error(eng, chain):
+    fake, clock = world()
+    h = fake._user
+    fake._user = lambda uid: {**h(uid), "id": "00u2"} if uid == "00u1" else h(uid)
+    with pytest.raises(OktaError):
+        import_org(eng, chain, adapter(fake, clock))
+    assert tables(eng)["grants"] == [] and chain.count() == 0
+
+
 # ---- re-running ------------------------------------------------------------------------------------------------
 
 def test_running_again_writes_nothing(eng, chain):
@@ -269,6 +326,7 @@ def test_other_sources_grants_are_never_touched(eng, chain):
 
 def test_an_api_error_reading_people_writes_nothing(eng, chain):
     fake, clock = world()
+    without_embedded_user(fake, "00u8")   # so 00u8 is read on its own
     for _ in range(4):   # every retry times out
         fake.timeout("GET", "/api/v1/users/00u8", committed=False)
     before = tables(eng)
@@ -329,14 +387,18 @@ def oauth(fake, clock, scopes):
                        session=s, sleep=clock.sleep, now=clock.now)
 
 
-def test_the_oauth_service_app_scopes_are_enough_and_users_read_is_needed(eng, chain):
+def test_the_oauth_service_app_scopes_are_enough_and_users_read_is_needed_only_for_the_fallback(eng, chain):
     fake, clock = world()
     assert import_org(eng, chain, oauth(fake, clock, SCOPES))["people"] == 8
+    no_users = [s for s in SCOPES if s != "okta.users.read"]
     e2 = store.connect(f"sqlite:///{eng.url.database}.2")
-    c2 = Chain(e2, Signer.generate())
+    assert import_org(e2, Chain(e2, Signer.generate()), oauth(fake, clock, no_users))["people"] == 8
+    without_embedded_user(fake, "00u8")
+    e3 = store.connect(f"sqlite:///{eng.url.database}.3")
+    c3 = Chain(e3, Signer.generate())
     with pytest.raises(OktaError) as e:
-        import_org(e2, c2, oauth(fake, clock, [s for s in SCOPES if s != "okta.users.read"]))
-    assert e.value.status == 403 and tables(e2)["grants"] == [] and c2.count() == 0
+        import_org(e3, c3, oauth(fake, clock, no_users))
+    assert e.value.status == 403 and tables(e3)["grants"] == [] and c3.count() == 0
 
 
 def test_cli_import_okta(eng, tmp_path, monkeypatch):
@@ -348,7 +410,7 @@ def test_cli_import_okta(eng, tmp_path, monkeypatch):
     assert r.exit_code == 0, r.output
     assert json.loads(r.output)["grants_added"] == 9
     assert json.loads(CliRunner().invoke(cli.main, ["import-okta", "--db", url]).output)["unchanged"] is True
-    fake.timeout("GET", "/api/v1/users/00u1", committed=False)
+    fake.timeout("GET", f"/api/v1/apps/{A1}/users", committed=False)
     monkeypatch.setattr(OktaAdapter, "from_env",
                         classmethod(lambda cls, env=None: adapter(fake, clock, max_retries=0)))
     del fake.app_users[A1]["00u2"]

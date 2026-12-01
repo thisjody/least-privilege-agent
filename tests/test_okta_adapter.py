@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -53,6 +54,12 @@ def test_lists_direct_grants_across_pages():
     assert {(x.permset, x.privilege, x.via) for x in gs} == {("editor", "write", "DIRECT")}
     pages = [p for m, p in fake.requests if p.startswith("/api/v1/apps/0oa1/users")]
     assert len(pages) == 4 and any("after=" in p for p in pages)
+
+
+def test_page_limit_is_kept_outside_the_import():
+    fake, clock = org(page_size=500)
+    adapter(fake, clock, page_limit=3).list_grants()
+    assert all("limit=3" in p for m, p in fake.requests)
 
 
 def test_unknown_privilege_is_treated_as_admin():
@@ -418,6 +425,62 @@ def test_oauth_secrets_not_in_repr_and_from_env_prefers_oauth(tmp_path):
     assert d._service_app is None
     with pytest.raises(ValueError):
         OktaAdapter(BASE, "t", service_app=ServiceApp(CLIENT, pem(key)))   # one credential, not two
+
+
+# ---- the person check's 2 s budget across a token refresh (VERIFICATION caveat 16) -------------------------------
+def person_check(a: OktaAdapter, used: list):
+    """OktaPeople on the adapter's tokens; the API side is a mock that is assigned whoever asks with a live token."""
+    import httpx
+    from lpa.policy.authz import OktaPeople
+    fake = a._s.get_adapter(BASE)
+
+    def handler(req):
+        tok = req.headers.get("authorization", "").removeprefix("Bearer ")
+        used.append(tok)
+        live = tok in fake.tokens and fake.tokens[tok][0] > fake.clock.now()
+        return httpx.Response(200, json={"id": "00u1", "scope": "USER"}) if live else httpx.Response(401)
+    return OktaPeople(BASE, auth=a.auth_headers, client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def token_posts(fake):
+    return [i for i, (m, p) in enumerate(fake.requests) if (m, p) == ("POST", "/oauth2/v1/token")]
+
+
+def test_person_check_with_no_usable_token_tries_once_within_its_budget():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    fake.timeout("POST", "/oauth2/v1/token", committed=False)          # a token endpoint too slow to answer
+    p = person_check(a, [])
+    t0 = time.monotonic()
+    with pytest.raises(OktaError):
+        p.may_use("00u1", "0oa1")                                     # no token at all: a no, and a fast one
+    assert len(token_posts(fake)) == 1 and clock.now() == 1_800_000_060.0   # one try, no backoff sleeps
+    [i] = token_posts(fake)
+    connect, read = fake.timeouts[i]
+    assert connect + read <= 2.0 and time.monotonic() - t0 < 2.0     # bounded by the check's budget, not 15 s
+    assert p.may_use("00u1", "0oa1") is True                           # the endpoint answers: the next call is a yes
+
+
+def test_person_check_renews_the_token_early_and_a_failed_renewal_keeps_the_old_one():
+    fake, clock = org()
+    a = oauth_adapter(fake, clock)
+    used: list = []
+    p = person_check(a, used)
+    assert p.may_use("00u1", "0oa1") is True and len(token_posts(fake)) == 1
+    first = used[-1]
+    clock.sleep(fake.token_ttl - 299)                                 # under 5 minutes left: renew ahead of time
+    fake.timeout("POST", "/oauth2/v1/token", committed=False)
+    assert p.may_use("00u1", "0oa1") is True and used[-1] == first    # the renewal failed: still a yes, old token
+    [_, i] = token_posts(fake)
+    connect, read = fake.timeouts[i]
+    assert connect + read <= 1.0                                      # a renewal gets half the budget at most
+    clock.sleep(59)
+    assert p.may_use("00u1", "0oa1") is True and used[-1] == first    # no new try for a minute after a failed one
+    assert len(token_posts(fake)) == 2
+    clock.sleep(1)
+    assert p.may_use("00u1", "0oa1") is True and used[-1] != first    # then renewed
+    clock.sleep(240)                                                  # the old token is dead; the new one is not
+    assert p.may_use("00u1", "0oa1") is True and len(token_posts(fake)) == 3
 
 
 # ---- live: a real Okta org, read-only unless a test app and user are named ------------------------------------

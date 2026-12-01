@@ -1,7 +1,8 @@
 """A live Okta org -> users and grants: who is assigned to each watched app now, and who those people are.
 
-- **Read first, write once.** Every app user of every app in OKTA_APPS (``OktaAdapter.assignments``, paginated),
-  then each assigned person (``OktaAdapter.people``). Only when every read succeeded does one transaction write the
+- **Read first, write once.** Every app user of every app in OKTA_APPS, with the person behind each one embedded in
+  the same pages (``OktaAdapter.assignments``, 500 a page), and only a person a page left out read on their own
+  (``OktaAdapter.people``). Only when every read succeeded does one transaction write the
   rows and one ``import`` receipt. Any API error raises before anything is written.
 - **Keys** are the adapter's: a person is their Okta user id and an app its Okta app id, so the usage from
   ``import-okta-log`` / ``collect-okta-log`` (actor id, AppInstance id) joins to them. A direct assignment is
@@ -75,8 +76,10 @@ def import_org(eng: Engine, chain: Chain, adapter: Any) -> dict[str, Any]:
     apps = sorted(adapter.apps)
     if not apps:
         raise ImportFailed("no watched apps: set OKTA_APPS (a comma list of app ids)")
-    grants: list[Grant] = adapter.assignments()
-    people: list[User] = adapter.people({g.user for g in grants})
+    found: dict[str, User] = {}
+    grants: list[Grant] = adapter.assignments(found)
+    people: list[User] = sorted([*found.values(), *adapter.people({g.user for g in grants} - found.keys())],
+                                key=lambda p: p.id)
     by_id = {g.id: g for g in grants}
     stats: Counter = Counter()
     with store.tx(eng) as c:

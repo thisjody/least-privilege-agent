@@ -244,6 +244,19 @@ def test_okta_uses_one_deadline_and_never_retries():
     assert len(seen) == 1 and seen[0].extensions["timeout"]["read"] <= 0.5
 
 
+def test_okta_a_token_fetch_spends_from_the_same_budget():
+    seen: list = []
+
+    def slow_headers(left):
+        time.sleep(0.15)                                              # a token fetch that used up the budget
+        return {"Authorization": "SSWS tok", "Accept": "application/json"}
+    p = okta({f"/api/v1/apps/{APP}/users/{UID}": httpx.Response(200, json={"id": UID})}, seen, timeout=0.1)
+    p._auth = slow_headers
+    with pytest.raises(TimeoutError):
+        p.may_use(UID, APP)
+    assert seen == []                                                 # no GET once the budget is gone
+
+
 def test_okta_url_must_be_a_bare_https_origin():
     for bad in ("http://lpa.okta.test", "https://lpa.okta.test/api", "https://u:p@lpa.okta.test"):
         with pytest.raises(ValueError):
@@ -309,7 +322,8 @@ def test_okta_person_check_can_use_the_oauth_service_app():
     """With a service app, every person check carries its access token, never an API token."""
     calls = {"n": 0}
 
-    def headers():
+    def headers(left):
+        assert 0 < left <= az.ORG_TIMEOUT                             # told what is left of the check's budget
         calls["n"] += 1
         return {"Authorization": "Bearer at-1", "Accept": "application/json"}
 
@@ -331,7 +345,7 @@ def test_okta_people_from_env_prefers_the_service_app(monkeypatch):
     built = []
 
     class FakeAdapter:
-        def auth_headers(self):
+        def auth_headers(self, budget=None):
             return {"Authorization": "Bearer from-adapter"}
 
         @classmethod
@@ -342,4 +356,4 @@ def test_okta_people_from_env_prefers_the_service_app(monkeypatch):
     env = {"OKTA_ORG_URL": ORG, "OKTA_SERVICE_CLIENT_ID": "0oa-svc", "OKTA_PRIVATE_KEY": "pem", "OKTA_APPS": APP,
            "OKTA_API_TOKEN": "tok"}
     p = OktaPeople.from_env(env)
-    assert built and p._auth() == {"Authorization": "Bearer from-adapter"}
+    assert built and p._auth(2.0) == {"Authorization": "Bearer from-adapter"}
