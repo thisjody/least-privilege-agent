@@ -4,7 +4,8 @@
   token as a fallback (an SSWS token carries every right of the admin who made it). The client assertion is a
   short-lived RS256/ES256 JWT (aud = the org's token URL, a fresh jti each time). The access token is kept until a
   minute before it expires; a 401 gets one fresh token and one retry. The token request and every API call go only
-  to the org's origin and never follow a redirect.
+  to the org's origin and never follow a redirect. ``auth_headers(budget)`` (the gate's person check) renews ahead
+  of time and within its budget instead: see there.
 
 - A grant this adapter changes is a direct assignment (``GET /api/v1/apps/{app}/users``, ``scope == "USER"``). Its permission set is
   the app user profile's ``role``; its privilege is the profile's ``privilege`` and, when that is missing or
@@ -170,7 +171,7 @@ class OktaAdapter:
         self._origin = f"https://{u.netloc}"
         self._service_app = service_app
         self._auth = {"Authorization": f"SSWS {token}"} if token else {}
-        self._access: tuple[str, float] | None = None   # (access token, expires at)
+        self._access: tuple[str, float, float] | None = None   # (access token, expires at, renew from)
         self._apps = [_id(a, "app id") for a in apps]
         self._s = session or requests.Session()
         self._sleep = sleep
@@ -208,9 +209,24 @@ class OktaAdapter:
         return f"OktaAdapter(origin={self._origin!r}, auth={how}, apps={self._apps!r})"
 
     # ---- auth -----------------------------------------------------------------------------------------------
-    def auth_headers(self) -> dict[str, str]:
-        """The headers every request to the org carries (a cached OAuth access token, or the API token)."""
-        return self._headers()
+    def auth_headers(self, budget: float | None = None) -> dict[str, str]:
+        """The headers every request to the org carries (a cached OAuth access token, or the API token).
+
+        With ``budget`` (seconds, the person check's time left) a token is never fetched at more than that cost: in
+        a token's last five minutes (or last half, if it is short-lived) one try with half the budget renews it, and
+        if that try is slow or fails the token still held is used; only with no token usable for another minute is
+        there one try with the whole budget, and its failure raises (the check is a no). No retries, no waiting."""
+        if budget is None or not self._service_app:
+            return self._headers()
+        now = self._now()
+        if self._access is None or now >= self._access[1] - 60:
+            self._access = self._fetch_token(budget)
+        elif now >= self._access[2]:
+            try:
+                self._access = self._fetch_token(budget / 2)
+            except OktaError:
+                pass   # keep the token we have; the next check tries again
+        return {"Authorization": f"Bearer {self._access[0]}", "Accept": "application/json"}
 
     def _headers(self) -> dict[str, str]:
         if not self._service_app:
@@ -219,13 +235,24 @@ class OktaAdapter:
             self._access = self._fetch_token()
         return {"Authorization": f"Bearer {self._access[0]}", "Accept": "application/json"}
 
-    def _fetch_token(self) -> tuple[str, float]:
+    def _fetch_token(self, budget: float | None = None) -> tuple[str, float, float]:
+        """A new access token. With ``budget``, one try whose connect and read timeouts together fit the budget."""
         sa, url = self._service_app, f"{self._origin}/oauth2/v1/token"
         assert sa is not None
-        r = self._request("POST", url, authed=False, data={
-            "grant_type": "client_credentials", "scope": " ".join(sa.scopes),
-            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            "client_assertion": sa.assertion(url, self._now())})
+        form = {"grant_type": "client_credentials", "scope": " ".join(sa.scopes),
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                "client_assertion": sa.assertion(url, self._now())}
+        if budget is None:
+            r = self._request("POST", url, authed=False, data=form)
+        else:
+            self.stats["requests"] += 1
+            try:
+                r = self._s.request("POST", url, data=form, headers={"Accept": "application/json"},
+                                    timeout=(budget / 2, budget / 2), allow_redirects=False)
+            except requests.RequestException as e:
+                raise OktaError(0, "", f"no token within {budget:.2f} s: {type(e).__name__}") from e
+            if r.status_code != 200:
+                raise self._error(r)
         try:
             b = r.json()
             tok, ttl, kind = b["access_token"], float(b["expires_in"]), b.get("token_type", "Bearer")
@@ -235,7 +262,8 @@ class OktaAdapter:
             raise OktaError(r.status_code, "", "the token endpoint's answer had no usable expires_in")
         if not isinstance(tok, str) or not tok or kind != "Bearer":
             raise OktaError(r.status_code, "", f"unsupported token type {str(kind)[:20]!r} (is DPoP required?)")
-        return tok, self._now() + ttl
+        exp = self._now() + ttl
+        return tok, exp, exp - min(300.0, ttl / 2)
 
     # ---- HTTP -----------------------------------------------------------------------------------------------
     @staticmethod

@@ -14,7 +14,9 @@ Modelled, because the real service does it and a client must survive it:
 - Pagination: ``limit`` (capped at ``max_limit``) and an opaque ``after`` cursor announced in a ``Link`` header.
 - Error bodies ``{errorCode, errorSummary, ...}``; unassigning an absent app user is 404 E0000007.
 - Lost responses: ``drop_response(method, path)`` commits server-side, then drops the connection.
-  ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted.
+  ``timeout(method, path, committed)`` raises ReadTimeout before or after the server acted (the token endpoint too:
+  ``timeout("POST", "/oauth2/v1/token", False)`` is a token endpoint too slow to answer). ``timeouts`` records the
+  timeout each request was sent with.
 - System Log: ``sso(user, app, published)`` adds a sign-on event; ``events`` records every effective change.
 - Users: ``GET /api/v1/users/{id}`` (``okta.users.read``) returns the user object: ``status`` and ``profile``, set
   with ``seed_user``; a user only seeded as an app user is ACTIVE with a bare profile. Unknown id: 404 E0000007.
@@ -102,6 +104,7 @@ class OktaFake(BaseAdapter):
         self.requests: list[tuple[str, str]] = []
         self.seen_auth_hosts: list[str] = []
         self.hosts: list[str] = []                                 # the host of every request received
+        self.timeouts: list[object] = []                           # the client's timeout on every request
         self._seq = 0
         self.clients: dict[str, tuple[object, set[str]]] = {}    # client id -> (public key, granted scopes)
         self.tokens: dict[str, tuple[float, set[str]]] = {}      # access token -> (expires at, scopes)
@@ -171,11 +174,15 @@ class OktaFake(BaseAdapter):
         path = u.path
         self.requests.append((request.method, path + (f"?{u.query}" if u.query else "")))
         self.hosts.append(u.netloc)
+        self.timeouts.append(timeout)
         if request.headers.get("Authorization"):
             self.seen_auth_hosts.append(u.netloc)
         if f"{u.scheme}://{u.netloc}" != self.base_url:
             raise requests.exceptions.ConnectionError(f"fake: unknown host {u.netloc}")
         if request.method == "POST" and path == "/oauth2/v1/token":
+            if ("POST", path, False) in self._timeouts:
+                self._timeouts.remove(("POST", path, False))
+                raise requests.exceptions.ReadTimeout("fake: the token endpoint did not answer in time")
             return self._token(request)
         auth = request.headers.get("Authorization", "")
         scopes: set[str] | None = None                        # None: SSWS, every scope

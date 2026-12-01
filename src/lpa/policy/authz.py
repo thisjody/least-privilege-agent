@@ -203,8 +203,9 @@ class OktaPeople:
 
     def __init__(self, org_url: str, token: str | None = None, *, auth: Callable[[], dict[str, str]] | None = None,
                  timeout: float = ORG_TIMEOUT, client: httpx.Client | None = None):
-        """``token`` is an Okta API token; ``auth`` instead returns the headers of an OAuth service app (preferred:
-        ``OktaAdapter.auth_headers``, which caches its access token and fetches a new one about once an hour)."""
+        """``token`` is an Okta API token; ``auth`` instead returns the headers of an OAuth service app, given the
+        seconds left in the check's budget (preferred: ``OktaAdapter.auth_headers``, which caches its access token,
+        renews it ahead of expiry, and never spends more than that budget getting one)."""
         u = urlsplit(org_url)
         if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment \
                 or u.path not in ("", "/"):
@@ -212,7 +213,7 @@ class OktaPeople:
         if bool(token) == bool(auth):
             raise ValueError("give an Okta API token or a service app's headers (one, not both)")
         self._origin = f"https://{u.netloc}"
-        self._auth = auth or (lambda: {"Authorization": f"SSWS {token}", "Accept": "application/json"})
+        self._auth = auth or (lambda _left: {"Authorization": f"SSWS {token}", "Accept": "application/json"})
         self._timeout = timeout
         self._http = client or httpx.Client(trust_env=False, follow_redirects=False)
 
@@ -235,7 +236,11 @@ class OktaPeople:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("no time left to ask Okta")
-        return self._http.get(self._origin + path, headers=self._auth(), timeout=left)
+        headers = self._auth(left)      # a token fetch, if one is due, spends from the same budget
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("no time left to ask Okta")
+        return self._http.get(self._origin + path, headers=headers, timeout=left)
 
     @staticmethod
     def _summary(r: httpx.Response) -> str:

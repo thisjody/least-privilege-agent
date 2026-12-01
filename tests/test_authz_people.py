@@ -309,7 +309,8 @@ def test_okta_person_check_can_use_the_oauth_service_app():
     """With a service app, every person check carries its access token, never an API token."""
     calls = {"n": 0}
 
-    def headers():
+    def headers(left):
+        assert 0 < left <= az.ORG_TIMEOUT                             # told what is left of the check's budget
         calls["n"] += 1
         return {"Authorization": "Bearer at-1", "Accept": "application/json"}
 
@@ -331,7 +332,7 @@ def test_okta_people_from_env_prefers_the_service_app(monkeypatch):
     built = []
 
     class FakeAdapter:
-        def auth_headers(self):
+        def auth_headers(self, budget=None):
             return {"Authorization": "Bearer from-adapter"}
 
         @classmethod
@@ -342,4 +343,4 @@ def test_okta_people_from_env_prefers_the_service_app(monkeypatch):
     env = {"OKTA_ORG_URL": ORG, "OKTA_SERVICE_CLIENT_ID": "0oa-svc", "OKTA_PRIVATE_KEY": "pem", "OKTA_APPS": APP,
            "OKTA_API_TOKEN": "tok"}
     p = OktaPeople.from_env(env)
-    assert built and p._auth() == {"Authorization": "Bearer from-adapter"}
+    assert built and p._auth(2.0) == {"Authorization": "Bearer from-adapter"}
