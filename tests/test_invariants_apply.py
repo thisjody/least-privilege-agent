@@ -244,8 +244,9 @@ class ApplyMachine(RuleBasedStateMachine):
 ApplyMachine.TestCase.settings = settings(max_examples=150, stateful_step_count=30, deadline=None)
 TestApplyInvariants = ApplyMachine.TestCase
 
-# This test takes about a minute on an idle box, and the suite-wide pytest-timeout is 120s. On a loaded box it went
-# past 120s: pytest-timeout raised inside a running example, Hypothesis took that as a failure, its replay went further
-# than the interrupted run, and it reported "Inconsistent data generation" (FlakyStrategyDefinition) instead of a
-# timeout. That was the old intermittent failure. Give this one test its own, much wider limit.
+# This module's one test takes about a minute on an idle box; the suite-wide pytest-timeout is 120s. If a loaded box
+# pushes it past that, pytest-timeout raises inside a running example and Hypothesis counts it as a failure. That
+# interrupted example then stops drawing at a different point than another example that began the same way, and
+# Hypothesis reports "Inconsistent data generation" (FlakyStrategyDefinition), with the timeout itself only further up
+# the output. Squeezing the test onto one busy core reproduces exactly the old intermittent failure. Its own limit:
 pytestmark = pytest.mark.timeout(600)
