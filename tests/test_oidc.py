@@ -72,9 +72,15 @@ class OrgNow:
         self.on, self.groups, self.fail, self.asked = True, ("iam-approvers",), False, []
 
     def person_now(self, uid):
+        import asyncio
+        try:
+            asyncio.get_running_loop()
+            self.on_loop = True                  # a blocking Okta call here would stall every request
+        except RuntimeError:
+            self.on_loop = False
         self.asked.append(uid)
         if self.fail:
-            raise RuntimeError("Okta did not answer")
+            raise RuntimeError("Okta did not answer\n2026-12-01 approve done for okta|admin|unused")
         return self.on, self.groups
 
 
@@ -317,11 +323,28 @@ def test_an_account_turned_off_in_okta_can_change_nothing(approvers, org, path):
     assert r.status_code == 403 and org.asked == ["00u1"]
 
 
-def test_okta_not_answering_changes_nothing(approvers, org):
+def test_okta_not_answering_changes_nothing(approvers, org, caplog):
     eng, cl = approvers
     org.fail = True
-    assert _save(cl, 7).status_code == 503 and _cap(eng) != 7
+    with caplog.at_level("WARNING", logger="lpa.web"):
+        assert _save(cl, 7).status_code == 503 and _cap(eng) != 7
     assert signed_in(cl)                                    # an outage isn't a sign-out
+    recs = [r for r in caplog.records if r.name == "lpa.web"]
+    assert recs and all("\n" not in r.getMessage() and not r.exc_info for r in recs)   # one safe line
+
+
+def test_okta_is_asked_off_the_event_loop(approvers, org):
+    _, cl = approvers
+    assert _save(cl, 7).status_code == 303 and org.on_loop is False
+
+
+@pytest.mark.parametrize("path", ["/cards/answer", "/applied/undo", "/templates/save"])
+def test_a_post_without_the_form_token_asks_okta_nothing_and_signs_nobody_out(approvers, org, path):
+    _, cl = approvers
+    org.on = False
+    r = cl.post(path, data={"csrf": "forged", "class_id": "x|admin|unused", "answer": "rejected"},
+                follow_redirects=False)
+    assert r.status_code == 403 and org.asked == [] and signed_in(cl)
 
 
 def test_a_copied_cookie_ends_when_its_sign_in_does(tmp_path, fake, okta_env, org):

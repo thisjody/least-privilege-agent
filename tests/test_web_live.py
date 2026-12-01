@@ -74,6 +74,7 @@ def test_live_dashboard_sign_in_and_an_answer(tmp_path, monkeypatch):
         if server.started:
             break
         time.sleep(0.05)
+    assert server.started, "the dashboard didn't start (is the port in use?)"
     step = lambda msg: print(f"live-dashboard: {msg}")   # noqa: E731
     try:
         b = requests.Session()                           # the browser: one cookie jar for the dashboard and Okta

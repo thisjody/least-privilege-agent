@@ -57,6 +57,10 @@ scripted in the repo; this list is their record.
   later; the replay counting group-held access; new import rows reusing the old receipt.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
+- **Asking Okta before a change** (the fourth round). Okta's status ignored by `person_now`; only the first page
+  of groups read; the change routes skipping the Okta check; Okta asked before the form's CSRF check; the Okta call
+  on the event loop; the raw Okta error logged. Each turned its tests red. The sign-in id checked against nothing
+  (before the fix) turned the copied-cookie test red.
 - **The undo message.** A removal the undo stopped before it was made reported as still removed; an older held
   record (with the removal since landed and the org not answering) reported as restored.
 
@@ -75,7 +79,7 @@ API token for any `lpa` command):
   `decide --org okta` made 3 cards (no history yet, so none could go automatically). Approving one removed that
   assignment in Okta; undo put it back with the same role and privilege; `reconcile` found nothing left to do; a
   re-import saw only the assignment's new date (see "An undo resets the grant's age"). The 23 receipts verify.
-  Approve and undo ran through the functions the dashboard calls, not through the dashboard itself;
+  Approve and undo ran through the functions the dashboard calls, not through the dashboard itself.
 - the dashboard's Okta sign-in (the fourth round, `tests/test_web_live.py`, `-m live`): `okta_fixtures.py
   --dashboard` made the OIDC web app `lpa-test-dashboard` (code + PKCE, client secret, one redirect,
   `http://localhost:8765/callback`, under the password-only test policy). The test gives `lpa-test-1` a fresh
@@ -84,12 +88,12 @@ API token for any `lpa` command):
   Okta redirected to `/callback` with a code, the dashboard traded it, checked the ID token and showed `/cards` as
   `lpa-test-1@example.com`. As that approver it rejected a seeded card (one signed `approve` receipt, actor
   `lpa-test-1@example.com`). Then the user was suspended in Okta mid-session: the next change (a template edit) was
-  refused with 403 and changed nothing, a copy of the session cookie no longer signed in, and the user was
-  unsuspended. The run's log:
+  refused with 403 and changed nothing; that refusal ended the sign-in, so a copy of the session cookie no longer
+  signed in; the user was unsuspended. The run's log:
   `GET /login -> 303 to Okta's authorize endpoint` / `Okta password sign-in -> SUCCESS` /
   `redirects: …/login/sessionCookieRedirect -> …/oauth2/v1/authorize -> http://localhost:8765/callback ->
   http://localhost:8765/cards` / `signed in to the dashboard as lpa-test-1@example.com` / `answered the card as the
-  signed-in approver (rejected)` / `suspended in Okta mid-session: the next change was refused (403), and the
+  signed-in approver (rejected); receipt …` / `suspended in Okta mid-session: the next change was refused (403), and the
   session's cookie no longer signs in; unsuspended again` / `record: 1 receipts verify`. 1 passed.
 
 **The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
@@ -167,7 +171,8 @@ back and that template switched to asking first.
   checked). Three runs gave the same outcome; that is a small sample.
 - **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in ran live
   for one person named as approver; a group approver through the ID token's `groups` claim didn't (the test app has no
-  groups claim filter; before a change the groups are read from Okta's API, which did run live). An automatic removal
+  groups claim filter; before a change the groups are read from Okta's API: that read ran live, but its answer wasn't
+  checked against an expected group). An automatic removal
   against the org (which needs history the test org doesn't have) wasn't run live, and neither was an approval that
   removes access through the dashboard (the live run rejected its card).
 - **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
@@ -181,9 +186,10 @@ back and that template switched to asking first.
 - **A sign-in outlasts its revocation only for viewing.** Before every change (answer, undo, template edit) the
   dashboard asks Okta whether the person's account is on and which groups they are in, so someone turned off or taken
   out of the approver group changes nothing from then on (run live: a suspended approver's next change was refused);
-  if Okta doesn't answer, the change is refused. Pages can still be viewed until the sign-in's hour is up. A copied
-  session cookie works, for viewing and for changes as that person, until the person signs out, Okta turns them off,
-  the hour is up, or the dashboard restarts. Sign-ins are held in the dashboard's memory, so it runs as one process.
+  if Okta doesn't answer, the change is refused. Pages can still be viewed until the sign-in's hour is up, or until the
+  person's next attempted change ends the sign-in. A copied session cookie works, for viewing and for changes as that
+  person, until the person signs out, the hour is up, or the dashboard restarts; once Okta has turned the person off,
+  the copy can only view, and only until a change is attempted with either copy. Sign-ins are held in the dashboard's memory, so it runs as one process.
   **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
   later (`lpa verify` checks everything, every time).
 - **Anchors are only as independent as their bucket.** In the live check the bucket was ours; in a deployment it

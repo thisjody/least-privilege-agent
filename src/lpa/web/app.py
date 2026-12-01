@@ -23,6 +23,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -165,7 +166,7 @@ def is_approver(t: Template | None, user: str, groups: tuple[str, ...] = ()) -> 
     return hmac.compare_digest(t.approver.strip().casefold().encode(), user.strip().casefold().encode())
 
 
-MAX_GROUPS = 200   # kept from the groups claim at sign-in; the session cookie stays small
+MAX_GROUPS = 200   # kept from the groups claim at sign-in, or Okta's answer before a change; the cookie stays small
 
 
 def _card(c: Any, cl: dict, user: str, groups: tuple[str, ...], show_all: bool) -> dict:
@@ -225,25 +226,27 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             live.pop(request.session.get("sid"), None)
         request.session.clear()
 
-    def confirmed(request: Request) -> str:
-        """For a change: the signed-in person, after asking Okta now whether their account is on, and taking their
-        groups from that answer. Revoking someone in Okta stops their next change, not their next sign-in."""
-        user = who(request)
+    async def confirmed(request: Request) -> Any:
+        """For a change, after the form's CSRF check: ask Okta now whether the signed-in person's account is on, and
+        take their groups from that answer. Revoking someone in Okta stops their next change, not their next sign-in.
+        Returns the checked form. The Okta call runs off the event loop, so a slow Okta stalls only this request."""
+        who(request)
+        form = await checked_form(request)
         if dev_user:
-            return user
+            return form
         try:
-            on, member_of = adapter.person_now(request.session.get("sub"))
-        except Exception:  # noqa: BLE001 - fail closed; the detail goes to the log
-            log.warning("could not confirm the signed-in person with Okta", exc_info=True)
+            on, member_of = await run_in_threadpool(adapter.person_now, request.session.get("sub"))
+        except Exception as e:  # noqa: BLE001 - fail closed
+            log.warning("could not confirm the signed-in person with Okta: %s", _one_line(f"{type(e).__name__}: {e}"))
             raise HTTPException(503, "Okta could not confirm your sign-in just now. Nothing was changed.") from None
         if not on:
             end(request)
             raise HTTPException(403, "Your Okta account is off. Nothing was changed.")
         request.session["groups"] = list(member_of[:MAX_GROUPS])
-        return user
+        return form
 
     def groups(request: Request) -> tuple[str, ...]:
-        """The signed-in person's Okta groups, from the ID token at sign-in."""
+        """The signed-in person's Okta groups: from the ID token at sign-in, then from Okta before each change."""
         if dev_user:
             return dev_groups
         g = request.session.get("groups")
@@ -296,8 +299,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "cards.html", cards=items, mine=sum(1 for i in items if i["can_act"]))
 
     async def answer(request: Request) -> Response:
-        user = confirmed(request)
-        form = await checked_form(request)
+        user = who(request)
+        form = await confirmed(request)
         cid, ans = field(form, "class_id"), field(form, "answer")
         if ans not in ANSWERS:
             raise HTTPException(400, "Unknown answer.")
@@ -325,7 +328,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         apply = importlib.import_module("lpa.apply")
         failed = False
         # A named approver: the template's own spelling, which apply compares exactly. A group: the person, and the
-        # groups their sign-in carried, which apply checks against the template again.
+        # groups Okta just gave for them, which apply checks against the template again.
         extra = {"groups": groups(request)} if approver_group(t.approver) else {}
         try:
             apply.approve(eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
@@ -364,8 +367,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "applied.html", rows=rows)
 
     async def undo(request: Request) -> Response:
-        user = confirmed(request)
-        form = await checked_form(request)
+        user = who(request)
+        form = await confirmed(request)
         cid = field(form, "class_id")
         with eng.connect() as c:
             exists = c.execute(select(store.classes.c.id).where(store.classes.c.id == cid)).scalar()
@@ -413,8 +416,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return render(request, "templates.html", rows=rows)
 
     async def save_template(request: Request) -> Response:
-        user = confirmed(request)
-        form = await checked_form(request)
+        user = who(request)
+        form = await confirmed(request)
         permset = field(form, "permset")
         try:
             pct = float(field(form, "threshold"))
