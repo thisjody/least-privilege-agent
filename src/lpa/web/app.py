@@ -353,13 +353,23 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             flash(request, "Nothing to undo: no access from this group is removed right now.", "warn")
             return back("/applied")
         apply = importlib.import_module("lpa.apply")
+        result: dict = {}
         try:
-            apply.undo(eng, chain, adapter, class_id=cid, by=user)
+            result = apply.undo(eng, chain, adapter, class_id=cid, by=user) or {}
         except Exception:  # noqa: BLE001
             log.exception("undo failed for %s", cid)
-        left = still_removed()
+        # held: this undo found the access still in the org and stopped the removal before it was made. Taken from
+        # what this call reported, never from older records: anything else not restored (made, or its outcome
+        # unknown because the org didn't answer) may still be removed.
+        held = result.get("held", 0) if isinstance(result, dict) else 0
+        left = max(still_removed() - held, 0)
         if left:
             flash(request, f"Not fully undone: {_plural(left, 'account')} still removed. Try again.", "warn")
+        elif held:
+            stopped = "1 removal was stopped before it was made" if held == 1 else \
+                f"{held} removals were stopped before they were made"
+            flash(request, f"Undone. Access is restored; {stopped}. If one lands anyway, the next lpa reconcile "
+                           "puts it back.")
         else:
             flash(request, "Undone. Access is restored.")
         return back("/applied")

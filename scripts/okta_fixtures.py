@@ -5,7 +5,8 @@
 Idempotent: everything is named lpa-test-*, found by name before it is created. Users are created STAGED
 (activate=false), so Okta sends no email. Each app gets two custom app-user attributes, role and privilege, which
 the adapter reads as the grant's permission set and privilege. Prints shell exports: OKTA_APPS, OKTA_TEST_APP_ID,
-OKTA_TEST_USER_ID. Remove everything with --teardown.
+OKTA_TEST_USER_ID. It also assigns lpa-test-crm to the group lpa-test-group (two members), so one person
+holds an app only through a group. Remove everything with --teardown.
 
     OKTA_PRIVATE_KEY=<path to a PEM key> python scripts/okta_fixtures.py --service-app
 
@@ -49,6 +50,9 @@ ASSIGN = [(1, "lpa-test-wiki", "viewer", "read"), (2, "lpa-test-wiki", "viewer",
           (3, "lpa-test-wiki", "editor", "write"), (1, "lpa-test-crm", "rep", "write"),
           (4, "lpa-test-crm", "rep", "write"), (5, "lpa-test-billing", "billing-admin", "admin"),
           (6, "lpa-test-billing", "viewer", "read")]
+# a group assigned to an app: its members hold the app through the group (scope GROUP), which import-okta loads as
+# "by group" and never proposes. lpa-test-1 also holds crm directly; lpa-test-6 only through the group.
+GROUP, GROUP_APP, GROUP_MEMBERS = "lpa-test-group", ("lpa-test-crm", "rep", "write"), [1, 6]
 
 
 def call(method: str, path: str, **kw) -> requests.Response:
@@ -107,6 +111,12 @@ def setup() -> None:
     for i, label, role, priv in ASSIGN:
         call("POST", f"/api/v1/apps/{apps[label]}/users", json={
             "id": users[f"lpa-test-{i}"], "scope": "USER", "profile": {"role": role, "privilege": priv}})
+    gid = group_id(GROUP) or call("POST", "/api/v1/groups", json={"profile": {
+        "name": GROUP, "description": "lpa test: holds an app through a group"}}).json()["id"]
+    label, role, priv = GROUP_APP
+    call("PUT", f"/api/v1/apps/{apps[label]}/groups/{gid}", json={"profile": {"role": role, "privilege": priv}})
+    for i in GROUP_MEMBERS:
+        call("PUT", f"/api/v1/groups/{gid}/users/{users[f'lpa-test-{i}']}")
     print(f"export OKTA_APPS={','.join(apps.values())}")
     print(f"export OKTA_TEST_APP_ID={apps['lpa-test-wiki']}")
     print(f"export OKTA_TEST_USER_ID={users['lpa-test-2']}")
@@ -229,9 +239,10 @@ def teardown() -> None:
     pid = policy_id(SIGNIN)                           # after the apps: a policy in use can't be deleted
     if pid:
         call("DELETE", f"/api/v1/policies/{pid}")
-    gid = group_id(SIGNIN)
-    if gid:
-        call("DELETE", f"/api/v1/groups/{gid}")
+    for name in (SIGNIN, GROUP):
+        gid = group_id(name)
+        if gid:
+            call("DELETE", f"/api/v1/groups/{gid}")
     print("removed", file=sys.stderr)
 
 

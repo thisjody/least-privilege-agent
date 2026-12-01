@@ -269,6 +269,39 @@ def test_undo_reaches_a_removal_still_in_flight(world, as_user, fake_apply):
     assert "Undone" in r.text
 
 
+@pytest.mark.parametrize("held", [True, False])
+def test_undo_says_when_a_removal_was_stopped_rather_than_restored(world, as_user, fake_apply, monkeypatch, held):
+    """A removal still on its way when undo runs is held, not made (a "held" record), so its access is still there:
+    the page says it was stopped and that a late one is put back by the next reconcile. With no held record the
+    outcome is unknown (the org didn't answer), so it still counts as removed, even with an older held record."""
+    eng, _ = world
+    with store.tx(eng) as c:
+        c.execute(insert(store.changes), [dict(grant_id="slack-00", class_id="slack|member|unused", intent="i-x",
+                                               done=None, prior="{}"),
+                                          dict(grant_id="slack-01", class_id="slack|member|unused", intent="i-y",
+                                               done="d-y", prior="{}")])
+
+    def undo(eng_, chain, adapter, *, class_id, by):   # like the real one: the made removal restored, the other held
+        fake_apply.calls.append(("undo", dict(class_id=class_id, by=by)))
+        with store.tx(eng_) as c:
+            c.execute(update(store.changes).where(store.changes.c.class_id == class_id,
+                                                  store.changes.c.done.is_not(None)).values(undo_done="u"))
+        # a held record exists either way (in the second case from an earlier reconcile, the removal since landed and
+        # the org didn't answer this undo): only what this undo reports counts
+        chain.append("denied", actor={"user": "system"}, subject="slack-00", idem="held:i-x",
+                     data={"action": "apply", "intent": "i-x", "reason": "held"})
+        return {"ok": True, "restored": 1, **({"held": 1} if held else {"in_flight": 1})}
+    monkeypatch.setattr(fake_apply, "undo", undo)
+    cl = as_user("alice")
+    page = cl.get("/applied").text
+    r = cl.post("/applied/undo", data={"csrf": csrf_of(page), "class_id": "slack|member|unused"})
+    if held:
+        assert "still removed" not in r.text and "Try again" not in r.text
+        assert "1 removal was stopped before it was made" in r.text and "lpa reconcile" in r.text
+    else:
+        assert "1 account still removed. Try again." in r.text and "stopped" not in r.text
+
+
 def test_non_approver_cannot_act(world, as_user, fake_apply):
     eng, chain = world
     alice = as_user("alice")
