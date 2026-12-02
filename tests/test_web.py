@@ -594,12 +594,13 @@ def test_a_double_submit_answers_once_and_says_so(world, as_user, fake_apply):
     with as_user("alice") as cl:
         token = csrf_of(cl.get("/cards").text)
         out: dict = {}
-        first = threading.Thread(target=lambda: out.update(a=cl.post("/cards/answer", data={"csrf": token, **form})))
+        first = threading.Thread(target=lambda: out.update(a=cl.post("/cards/answer", data={"csrf": token, **form},
+                                                                     follow_redirects=False)))
         first.start()
         try:
             assert started.wait(10)
-            second = threading.Thread(target=lambda: out.update(b=cl.post("/cards/answer",
-                                                                          data={"csrf": token, **form})))
+            second = threading.Thread(target=lambda: out.update(b=cl.post("/cards/answer", data={"csrf": token, **form},
+                                                                          follow_redirects=False)))
             second.start()
             threading.Event().wait(0.5)
         finally:
@@ -607,4 +608,8 @@ def test_a_double_submit_answers_once_and_says_so(world, as_user, fake_apply):
             first.join(30)
         second.join(30)
     assert len(fake_apply.calls) == 1
-    assert "Rejected." in out["a"].text and "already answered" in out["b"].text
+
+    def flash(r):   # each response's own flash, from the session cookie it set (the shared jar keeps only the last)
+        payload = r.cookies["lpa_session"].split(".")[0]
+        return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["flash"]["text"]
+    assert flash(out["a"]).startswith("Rejected.") and "already answered" in flash(out["b"])
