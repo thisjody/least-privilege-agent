@@ -81,7 +81,9 @@ on Postgres only opening and upgrading a store and importing sign-ins are tested
   2. `lpa import-okta-log <archive>` once, then `lpa collect-okta-log` daily, load the sign-in history (below).
   3. `lpa template <permission set> --approver <login or group:name>` once per permission set (the app user
      profile's `role` names it), so its cards have an approver. It asks first until you add `--auto` with a `--threshold`;
-     the dashboard edits it after that.
+     the dashboard edits it after that. A grant whose app user profile has no `privilege` attribute counts as admin,
+     which is high risk and always a card, so add `privilege` (read, write or admin) to the app's profile for any
+     class to go automatically.
   4. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
      `lpa policy-init policy.tuples --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
   5. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.

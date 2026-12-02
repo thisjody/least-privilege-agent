@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `4139ee2` (the fifth round merged, three scans and four reviews of the fix diffs): **392 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `ecf1061` (the fifth round merged, three scans, four reviews of the fix diffs and the final review): **394 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -189,6 +189,12 @@ back and that template switched to asking first.
 ## Reviews
 
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
+- **Blind review of `27fd2bd`** (whole tree, the candidate before this one): one high, fixed in `ecf1061` with a
+  test red first: rejecting a grant as unused kept it out of every later class, so it was never proposed when its
+  account was turned off (an answer now holds for its reason only). The apply engine's app lookup moved to the class
+  key's own parser (test red first). The rest are limits below (reconcile finishing an approval, direct-plus-group
+  assignments, the dashboard's "today", two messages, the cookie size) or doc fixes (the `privilege` attribute, the
+  replay on apps Okta never logs, the demo's class count).
 - **Blind review of `35d2d83`** (a reviewer with no context on how it was built, reading the whole tree): 11
   findings. Fixed in the fifth round, each with a failing test first: unused measured on all apps' history at once,
   so an app with none, or a collector that stopped, went automatic (now per app, and only up to where that app's
@@ -281,8 +287,9 @@ back and that template switched to asking first.
 **What Okta can't tell us**
 - A deactivated person who is still assigned counts as assigned; a contractor counts as ended only once the account
   is off (Okta has no contract end date); a service or break-glass account is recognised only by its `userType`.
-- Usage is sign-ins: access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The replay
-  measures how often that mattered in the past; it can't see what the logs never held.
+- Usage is sign-ins: access used without a sign-in Okta sees (API tokens, long sessions) looks unused, and the
+  replay can't tell: for an app used that way it counts no case as broken, which counts toward going automatically.
+  Keep such apps' templates ask-first.
 - History may end up to 2 days before yesterday and still count as reaching today (the collector's lag), so a
   sign-in in those unread days is not seen until the next collect; `lpa auto` decides again first, on what is read.
 - An archive day counts as read in full if the files hold any event for it, for every app in `OKTA_APPS`. An export
@@ -336,10 +343,20 @@ back and that template switched to asking first.
 - The record page's full check runs under one lock at most once a minute; while it runs, other viewers' record
   checks wait on it, each holding a worker thread, so a signed-in viewer reloading it many times at once can stall
   other pages and changes until that check ends.
+- A person assigned to an app both directly and through a group is proposed on the direct assignment; removing it
+  leaves the group's access in place (the record says removed). How Okta answers that removal wasn't checked live.
+- The dashboard takes "today" when it starts, so its history header doesn't notice a collector that stops while it
+  runs; restart it daily. Dates for the daily cap and "today" are the machine's local date; sign-in days are UTC
+  (the 2-day lag absorbs the difference).
+- The dashboard says "Approved" even when some of the removals failed (reconcile retries them), and "approve checked
+  only" with every box checked is refused with a "the card may have changed" message.
+- The session cookie holds up to 200 group names; with a broad groups-claim filter it can pass a browser's 4 KB
+  cookie limit, and sign-in loops back to Okta. Filter the claim to the approver groups.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
-- A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
-  class tries it again; if an admin has given it back since, reconcile removes it again under the old approval.
+- An approval stands until its class is done: each later `lpa reconcile` tries again any grant the approval
+  didn't finish (already gone at the time, or an Okta read that failed), even if an admin has given it back or the
+  person has used the app since. Decide doesn't revisit an answered class.
 - Automatic removals in a class that was later switched to ask first, re-routed to a card and rejected can't be undone
   from lpa; put them back in Okta (the record lists each one).
 - The replay counts a grant we removed as a case that didn't break at the cuts after its removal, so a class's break
