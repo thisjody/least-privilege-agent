@@ -741,3 +741,39 @@ def test_a_slow_upload_does_not_hold_up_other_changes(world, monkeypatch, fake_a
             return r
     r = anyio.run(main)
     assert r.status_code in (200, 303), r.text
+
+
+def test_large_forms_are_parsed_two_at_a_time(world, monkeypatch, fake_apply):
+    """Security scan of ea3faa6: parsing a 16 MiB form costs about 140 MB, so at most two forms over 1 MiB are
+    parsed at once; the rest wait, and memory stays bounded however many a signed-in person sends."""
+    import anyio
+    import httpx
+    from starlette.requests import Request
+    from lpa.web.app import create_app
+    monkeypatch.setenv("LPA_DEV_USER", "alice")
+    for v in ("OKTA_ORG_URL", "LPA_SESSION_SECRET"):
+        monkeypatch.delenv(v, raising=False)
+    eng, chain = world
+    app = create_app(eng, chain, adapter=object(), today=TODAY)
+    inside, most, orig = [0], [0], Request.form
+
+    async def counting_form(self, *a, **k):
+        inside[0] += 1
+        most[0] = max(most[0], inside[0])
+        await anyio.sleep(0.2)
+        try:
+            return await orig(self, *a, **k)
+        finally:
+            inside[0] -= 1
+    monkeypatch.setattr(Request, "form", counting_form)
+
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+            tok = csrf_of((await c.get("/cards")).text)
+            body = f"csrf={tok}&class_id=x&answer=rejected&pad=".encode() + b"a" * (1024 * 1024 + 1)
+            async with anyio.create_task_group() as tg:
+                for _ in range(5):
+                    tg.start_soon(lambda: c.post("/cards/answer", content=body, follow_redirects=False,
+                                                 headers={"content-type": "application/x-www-form-urlencoded"}))
+    anyio.run(main)
+    assert most[0] <= 2

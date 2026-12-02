@@ -45,6 +45,7 @@ SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
 SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active; Okta is also asked about the person before each change
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
+BIG_FORM = 1024 * 1024  # bytes: a form past this is parsed only two at a time (memory)
 SMALL_FORM = 4 * 1024  # bytes: a form that carries only its token (sign-out), which anyone may post
 FORM_LIMIT = 16 * 1024 * 1024  # bytes: the largest form body read (a card answered with "Show all" costs about
                                # 110 bytes an account, so about 140,000 accounts fit)
@@ -231,6 +232,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     # holds no thread; the change itself runs in a worker thread (an approve or undo of a large class makes Okta
     # requests per grant and may wait out a rate limit), so every other request is still served.
     change_lock = asyncio.Lock()
+    big_forms = asyncio.Semaphore(2)   # forms over BIG_FORM parsed at once (see checked_form)
 
     def one_at_a_time(handler: Any) -> Any:
         async def serial(request: Request) -> Response:
@@ -311,7 +313,11 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             raise HTTPException(411, "A form needs its length stated.")
         if int(n) > limit:
             raise HTTPException(413, "That form is too large.")
-        form = await request.form(max_fields=max(16, limit // 16))   # "Show all" sends two fields an account
+        if int(n) > BIG_FORM:             # about 9 MB of memory a MiB to parse: at most two big ones at a time
+            async with big_forms:
+                form = await request.form(max_fields=max(16, limit // 16))   # "Show all" sends two fields an account
+        else:
+            form = await request.form(max_fields=max(16, limit // 16))
         got = form.get("csrf")
         if not (want and isinstance(got, str) and hmac.compare_digest(want.encode(), got.encode())):
             raise HTTPException(403, "This form has expired. Reload the page and try again.")
