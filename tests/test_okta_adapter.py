@@ -69,12 +69,25 @@ def test_person_now_reads_the_account_and_every_group_page():
     fake.groups["00u1"] = ["Everyone", "eng", "iam-approvers"]          # two pages
     fake.seed_user("00u2", "SUSPENDED")
     a = adapter(fake, clock)
-    assert a.person_now("00u1") == (True, ("Everyone", "eng", "iam-approvers"))
+    assert a.person_now("00u1") == (True, ("eng", "iam-approvers"))   # Everyone is BUILT_IN, not an Okta group
     assert a.person_now("00u2")[0] is False
     with pytest.raises(OktaError):
         a.person_now("00u404")                                           # no such person is an error, not a no
     with pytest.raises(ValueError):
         a.person_now("../apps")
+
+
+def test_person_now_counts_only_groups_made_in_okta():
+    """An approver group is matched by name, so only groups made in Okta count: a group imported from AD or LDAP
+    (APP_GROUP) is named by that directory, and could carry the approver group's name."""
+    fake, clock = org()
+    fake.seed_user("00u1", "ACTIVE")
+    fake.groups["00u1"] = [("iam-approvers", "APP_GROUP"), ("eng", "OKTA_GROUP"), ("Everyone", "BUILT_IN")]
+    fake.seed_user("00u2", "ACTIVE")
+    fake.groups["00u2"] = [("iam-approvers", "OKTA_GROUP")]
+    a = adapter(fake, clock)
+    assert a.person_now("00u1") == (True, ("eng",))
+    assert a.person_now("00u2") == (True, ("iam-approvers",))
 
 
 def test_unknown_privilege_is_treated_as_admin():

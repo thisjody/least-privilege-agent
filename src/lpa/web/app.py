@@ -2,7 +2,8 @@
 
 Server-rendered (Starlette + Jinja2). Every POST carries a CSRF token. Only a template's approver may answer its
 cards, undo its changes or edit it; everyone else sees read-only pages. Changes go through ``lpa.apply`` (imported
-when used), so the dashboard itself never touches a grant.
+when used), so the dashboard itself never touches a grant. A change runs in a worker thread, one at a time, after
+the CSRF check and Okta's answer about the person; the event loop keeps serving every other request meanwhile.
 """
 from __future__ import annotations
 
@@ -200,6 +201,16 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     # sign-out (or a restart) ends every copy of it. Held in memory: the dashboard runs as one process.
     live: dict[str, int] = {}
     live_lock = threading.Lock()
+    # Changes (answer, undo, template edit) run in a worker thread, off the event loop: an approve or undo of a large
+    # class makes Okta requests per grant and may wait out a rate limit, and every other request must still be
+    # served. They run one at a time, as they did on the event loop, so apply never sees two at once from here.
+    change_lock = threading.Lock()
+
+    async def one_change(fn: Any, *a: Any, **kw: Any) -> Any:
+        def run() -> Any:
+            with change_lock:
+                return fn(*a, **kw)
+        return await run_in_threadpool(run)
 
     if oidc is not None:
         host = urlsplit(os.environ.get("LPA_BASE_URL", "").strip()).hostname
@@ -331,8 +342,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         # groups Okta just gave for them, which apply checks against the template again.
         extra = {"groups": groups(request)} if approver_group(t.approver) else {}
         try:
-            apply.approve(eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
-                          evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids, **extra)
+            await one_change(apply.approve, eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
+                             evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids, **extra)
         except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
             log.exception("approve failed for %s", cid)
             failed = True
@@ -343,7 +354,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         elif failed or state != ans:
             flash(request, "Not done. The card may have changed since you opened it. Reload and look again.", "warn")
         elif ans == "rejected":
-            flash(request, f"Rejected. Nothing was removed from {cid.split('|')[0]}.")
+            flash(request, f"Rejected. Nothing was removed from {ClassKey.parse(cid).app}.")
         else:
             kept = f", keeping {_plural(len(except_ids), 'account')}" if except_ids else ""
             flash(request, f"Approved{kept}. See Applied to undo.")
@@ -389,7 +400,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         apply = importlib.import_module("lpa.apply")
         result: dict = {}
         try:
-            result = apply.undo(eng, chain, adapter, class_id=cid, by=user) or {}
+            result = await one_change(apply.undo, eng, chain, adapter, class_id=cid, by=user) or {}
         except Exception:  # noqa: BLE001
             log.exception("undo failed for %s", cid)
         # held: this undo found the access still in the org and stopped the removal before it was made. Taken from
@@ -429,23 +440,27 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             flash(request, "Not saved. Check the approver, the break rate (0 to 100), the risk level and the daily "
                            "limit.", "warn")
             return back("/templates")
-        for _ in range(5):   # the record append joins this transaction, so a lost race retries the whole save
-            try:
-                with store.tx(eng) as c:
-                    old = store.get_template(c, permset)
-                    if old is None:
-                        raise HTTPException(404, "No such template.")
-                    if not is_approver(old, user, groups(request)):
-                        raise HTTPException(403, "Only this template's approver can change it.")
-                    new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
-                                   threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
-                    store.put_template(c, new)
-                    chain.append("template_edit", actor={"user": user, "agent": "dashboard"}, subject=permset,
-                                 data={"before": to_dict(old), "after": to_dict(new)}, conn=c)
-                break
-            except IntegrityError:
-                continue
-        else:
+        member_of = groups(request)
+
+        def save() -> bool:
+            for _ in range(5):   # the record append joins this transaction, so a lost race retries the whole save
+                try:
+                    with store.tx(eng) as c:
+                        old = store.get_template(c, permset)
+                        if old is None:
+                            raise HTTPException(404, "No such template.")
+                        if not is_approver(old, user, member_of):
+                            raise HTTPException(403, "Only this template's approver can change it.")
+                        new = Template(permset=permset, approver=approver, auto=field(form, "auto") == "on",
+                                       threshold=round(pct / 100, 6), ceiling=ceiling, daily_cap=cap)
+                        store.put_template(c, new)
+                        chain.append("template_edit", actor={"user": user, "agent": "dashboard"}, subject=permset,
+                                     data={"before": to_dict(old), "after": to_dict(new)}, conn=c)
+                    return True
+                except IntegrityError:
+                    continue
+            return False
+        if not await one_change(save):
             flash(request, "Not saved: the record was busy. Try again.", "warn")
             return back("/templates")
         flash(request, f"Saved {permset}. The change is in the record.")

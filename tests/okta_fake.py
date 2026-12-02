@@ -35,6 +35,10 @@ Modelled, because the real service does it and a client must survive it:
   ``credentials.password`` is write-only: kept, never returned (``"password": {}`` when one is set, as in the
   update example). ``externalId`` is set only by provisioning or import (``seed_app_user(external_id=...)``) and is
   null on an assignment the API created.
+- A user's groups (``GET /api/v1/users/{id}/groups``) carry ``type``: ``OKTA_GROUP`` (made in Okta), ``APP_GROUP``
+  (imported from an app, such as AD or LDAP, named by that app) or ``BUILT_IN`` (Everyone)
+  (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/group). ``groups[uid]`` holds a name
+  (OKTA_GROUP; "Everyone" is BUILT_IN) or a ``(name, type)`` pair.
 - App objects: ``GET /api/v1/apps/{id}`` carries ``features``, the app's enabled provisioning features
   (``set_features(app, [...])``; ``None`` leaves the field out, as an unreadable answer).
 """
@@ -108,7 +112,7 @@ class OktaFake(BaseAdapter):
         self.family_limits = dict(family_limits or {})
         self.users: set[str] = set()
         self.people: dict[str, dict] = {}                 # uid -> {"status", "profile"} (seed_user)
-        self.groups: dict[str, list[str]] = {}            # uid -> the names of the groups they are in
+        self.groups: dict[str, list] = {}                 # uid -> their groups: a name, or (name, type)
         self.created: dict[tuple[str, str], str] = {}     # (app, uid) -> when the app user was created
         self.creds: dict[tuple[str, str], dict] = {}      # (app, uid) -> {"userName", "password"?}
         self.external: dict[tuple[str, str], str] = {}    # (app, uid) -> externalId (provisioning/import only)
@@ -405,8 +409,11 @@ class OktaFake(BaseAdapter):
     def _h_user_groups(self, req, rl, q, body, uid):
         if uid not in self.users:
             return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
-        return self._page(req, rl, q, [{"id": f"00g{i}", "type": "OKTA_GROUP", "profile": {"name": n}}
-                                       for i, n in enumerate(self.groups.get(uid, ["Everyone"]))])
+        out = []
+        for i, n in enumerate(self.groups.get(uid, ["Everyone"])):
+            name, kind = n if isinstance(n, tuple) else (n, "BUILT_IN" if n == "Everyone" else "OKTA_GROUP")
+            out.append({"id": f"00g{i}", "type": kind, "profile": {"name": name}})
+        return self._page(req, rl, q, out)
 
     def _h_get_app(self, req, rl, q, body, app):
         if app not in self.app_users:

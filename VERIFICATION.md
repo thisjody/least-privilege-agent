@@ -83,6 +83,15 @@ scripted in the repo; this list is their record.
   (before the fix) turned the copied-cookie test red.
 - **The undo message.** A removal the undo stopped before it was made reported as still removed; an older held
   record (with the removal since landed and the org not answering) reported as restored.
+- **The fifth round, Okta and dashboard** (fix/c2-okta, each test run on the code before its fix):
+  - the user name: snapshot and restore without `credentials.userName` (the fake, like Okta, gives a re-created
+    assignment the app's template name, so the overridden name comes back wrong; two tests red); a prior from
+    before the fix still restores;
+  - groups: `person_now` counting every group type (an `APP_GROUP` named like the approver group, and the built-in
+    Everyone, counted; two tests red);
+  - a change on the event loop: approve and undo run on it (a page requested meanwhile waits until the change ends;
+    both cases red). The one-at-a-time test passes on the old code (the loop serialised changes) and goes red with
+    the new lock taken out (three answers ran together).
 
 ## Live runs
 
@@ -115,6 +124,11 @@ API token for any `lpa` command):
   http://localhost:8765/cards` / `signed in to the dashboard as lpa-test-1@example.com` / `answered the card as the
   signed-in approver (rejected); receipt …` / `suspended in Okta mid-session: the next change was refused (403), and the
   session's cookie no longer signs in; unsuspended again` / `record: 1 receipts verify`. 1 passed.
+- **The user name, live** (fix/c2-okta, `test_live_restore_keeps_an_overridden_user_name`): the test user's name
+  in the test SAML app was set by hand to a non-template value, then removed and restored through the adapter; Okta
+  had the same user name afterwards (`lpa-test-override-…@example.com` before and after), and the assignment was
+  put back to its template name. Run by hand with the old restore body (profile only), Okta gave the re-created
+  assignment the template name (`lpa-test-2@example.com`) instead: the bug was real in Okta, not only in the fake.
 - **On `3dc40ca`** (the fourth round's fixes merged): `okta_fixtures.py --signins` made fresh sign-ins (the same three
   user:app pairs), then every live test ran against the test org, 7 passed:
   `test_authz_people::test_live_okta_removal_counts_on_the_next_call`, `test_okta_adapter::test_live_reads`,
@@ -225,6 +239,15 @@ back and that template switched to asking first.
   automatic removal can let that one removal through; it is on the record, and `lpa reconcile` (run it on a schedule)
   puts it back. The daily cap holds for one `lpa auto` at a time.
 - A removal already on its way when its person signs in again still finishes; the next decide stops the rest.
+- Undo restores what Okta lets a client set on an assignment: its scope, profile and user name in the app. It
+  can't restore a password set per assignment (Okta never returns one, so none is kept), nor `externalId` (the
+  account's id in the app, read-only, written by provisioning or import; apps with provisioning on are always a
+  card, with a warning) or the assignment's status and dates.
+- Which cards show an answer form comes from the sign-in's `groups` claim, which has names only, so an imported
+  group named like an approver group can show the form; the answer itself is refused, because before every change
+  only groups made in Okta (`OKTA_GROUP`) count.
+- The dashboard makes one change at a time (an approve, undo or template edit), off the event loop: pages keep
+  loading during a long approve, and a second change waits for the first.
 - An import running while a change is applied can mark that grant present again until the next import.
 - An approved card for an app that turned provisioning on afterwards stops, and stays approved; answering it again
   isn't built.
