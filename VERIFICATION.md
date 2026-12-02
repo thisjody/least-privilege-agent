@@ -9,8 +9,9 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `3dc40ca`: **340 passed,
-7 skipped**. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `735546b` (the fifth round merged): **385 passed,
+8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
+(3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
 were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
 (v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
@@ -73,6 +74,9 @@ scripted in the repo; this list is their record.
   never read judged on another app's year (all 20 proposed); a new app on a collector that already had a cursor (not
   backfilled, all 20 looked unused); a collector stopped 95 days ago (all 20 daily users proposed); unused measured
   against today rather than the history's end; a hole in an app's history not restarting the run.
+- **The dashboard header and flash** (round5 merge, `tests/test_web.py`): one "History: N days" from the usage table's
+  span (both per-app header tests red on `d16ac5d`: an app with 30 days and one stopped 40 days ago both read as
+  365 days); the Rejected flash naming the app by `cid.split('|')[0]` (an app `pay|roll%` shown as `pay%7Croll%25`).
 - **Apply.** A removal still in flight finished after its authority was gone (the property test and two unit tests
   go red); the drift guard read from the class's current route; provisioning not re-read at apply time; an undo
   settling every grant of its class; a template written without its record.
