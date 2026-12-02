@@ -12,7 +12,7 @@ An IAM admin can't approve 10,000 suggestions. An agent proposes taking away acc
    - its class cleared its template on the evidence shown, or
    - the named approver said yes to that exact evidence (the class's `evidence_hash`).
 
-   Each change has exactly one `apply_done` receipt, and undo restores what was there before: for Okta, every field a client may set on an app user assignment (`scope`, `profile`, `credentials.userName`); never a password, and not the read-only `externalId`, `status`, `syncState` or dates.
+   Each change has exactly one `apply_done` receipt, and undo restores what was there before: for Okta, every field a client may set on an app user assignment that Okta also returns (`scope`, `profile`, `credentials.userName`); never a password (write-only in Okta, so never kept), and not the read-only `externalId`, `status`, `syncState` or dates.
 2. **I2, the gateway.** The agent never completes a tool call that the policy didn't allow for the named user (OpenFGA for the agent's side, the org for the person's app access, both asked on that call). The gateway fails closed: any error means deny. No apply tool exists for the agent.
 3. **I3, the record.**
    - The receipt chain verifies.
@@ -110,7 +110,7 @@ src/lpa/
   - **Templates**: edit approver, auto, threshold, ceiling and daily cap; each save writes a `template_edit` receipt.
   - **Receipts**: the latest receipts, and the `verify` result.
   - The header always says "History: N days" (from `store.history_span`).
-- Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`. Each change (answer, undo, template edit) first asks Okta about the person (`OktaAdapter.person_now`: account on, the names of groups of type `OKTA_GROUP` only, so an imported `APP_GROUP` with an approver group's name never counts; any error refuses the change), so Okta sign-in needs `--org okta`. The cookie carries a sign-in id the process keeps in memory; sign-out or a restart ends it. Changes run in a worker thread, one at a time, after those checks, so a long approve or undo (Okta requests per grant, a rate-limit wait) never stalls other requests.
+- Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`. Each change (answer, undo, template edit) first asks Okta about the person (`OktaAdapter.person_now`: account on, the names of groups of type `OKTA_GROUP` only, so an imported `APP_GROUP` with an approver group's name never counts; any error refuses the change), so Okta sign-in needs `--org okta`. The cookie carries a sign-in id the process keeps in memory; sign-out or a restart ends it. Changes run one at a time: a change waiting its turn makes its checks (CSRF, Okta, the card's state) when the turn comes, then runs in a worker thread, so a long approve or undo (Okta requests per grant, a rate-limit wait) never stalls other requests.
 - CSRF token on every POST.
 - The words are plain admin words. No "invariant" and no "receipt chain" in the UI. Say "record" and "signed".
 

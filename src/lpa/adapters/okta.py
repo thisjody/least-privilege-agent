@@ -13,7 +13,7 @@
 - ``assignments`` also reads app users held only through a group (via GROUP) and, given a dict, the person behind
   each one from the same pages (``expand=user``), so ``importers/okta_org.py`` loads the org in one request per 500
   assignments; ``people`` reads a person on their own, for any page entry that came without one. remove unassigns the app user; restore re-assigns it with
-  every field Okta lets a client set on an assignment: ``scope``, ``profile`` and ``credentials.userName`` (the name
+  every field Okta lets a client set on an assignment and also returns: ``scope``, ``profile`` and ``credentials.userName`` (the name
   the app sees: an overridden SAML NameID or SWA username). Never a password: Okta never returns one, so none is
   kept or sent; an app whose password was set per assignment needs it set again. ``externalId`` (the account's id in
   the app) is read-only, written by Okta's provisioning or import, and is not restored; nor are the read-only

@@ -91,7 +91,10 @@ scripted in the repo; this list is their record.
     Everyone, counted; two tests red);
   - a change on the event loop: approve and undo run on it (a page requested meanwhile waits until the change ends;
     both cases red). The one-at-a-time test passes on the old code (the loop serialised changes) and goes red with
-    the new lock taken out (three answers ran together).
+    the new lock taken out (three answers ran together);
+  - from the review of that fix: a change waiting its turn used Okta's answer from before the wait (a person turned
+    off meanwhile still changed a template), and a double-clicked answer reached apply twice (a refusal on the
+    record, the wrong message). Both tests red on the first fix; the lock now covers the checks too.
 
 ## Live runs
 
@@ -247,7 +250,10 @@ back and that template switched to asking first.
   group named like an approver group can show the form; the answer itself is refused, because before every change
   only groups made in Okta (`OKTA_GROUP`) count.
 - The dashboard makes one change at a time (an approve, undo or template edit), off the event loop: pages keep
-  loading during a long approve, and a second change waits for the first.
+  loading during a long approve, and a second change waits for the first, then asks Okta and reads the card. Many
+  people changing at once queue; nothing bounds the queue.
+- Undo now sends the assignment's user name back to Okta. That was run live on a SAML app only; an app type that
+  refuses a client-set user name would fail the restore, and the undo would stay in flight until fixed by hand.
 - An import running while a change is applied can mark that grant present again until the next import.
 - An approved card for an app that turned provisioning on afterwards stops, and stays approved; answering it again
   isn't built.

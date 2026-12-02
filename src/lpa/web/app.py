@@ -2,11 +2,13 @@
 
 Server-rendered (Starlette + Jinja2). Every POST carries a CSRF token. Only a template's approver may answer its
 cards, undo its changes or edit it; everyone else sees read-only pages. Changes go through ``lpa.apply`` (imported
-when used), so the dashboard itself never touches a grant. A change runs in a worker thread, one at a time, after
-the CSRF check and Okta's answer about the person; the event loop keeps serving every other request meanwhile.
+when used), so the dashboard itself never touches a grant. Changes run one at a time: each, in its turn, checks the
+form's CSRF token, asks Okta about the person (with Okta sign-in), checks the card, then runs in a worker thread, so
+every other request is still served meanwhile.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import importlib
 import json
@@ -201,16 +203,21 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     # sign-out (or a restart) ends every copy of it. Held in memory: the dashboard runs as one process.
     live: dict[str, int] = {}
     live_lock = threading.Lock()
-    # Changes (answer, undo, template edit) run in a worker thread, off the event loop: an approve or undo of a large
-    # class makes Okta requests per grant and may wait out a rate limit, and every other request must still be
-    # served. They run one at a time, as they did on the event loop, so apply never sees two at once from here.
-    change_lock = threading.Lock()
+    # Changes (answer, undo, template edit) run one at a time, as they did when they ran on the event loop: each
+    # change request holds this lock from its Okta check, through its own checks of the card, to the change itself,
+    # so the person and the card are read when its turn comes, not before it waited. The lock is awaited, so waiting
+    # holds no thread; the change itself runs in a worker thread (an approve or undo of a large class makes Okta
+    # requests per grant and may wait out a rate limit), so every other request is still served.
+    change_lock = asyncio.Lock()
+
+    def one_at_a_time(handler: Any) -> Any:
+        async def serial(request: Request) -> Response:
+            async with change_lock:
+                return await handler(request)
+        return serial
 
     async def one_change(fn: Any, *a: Any, **kw: Any) -> Any:
-        def run() -> Any:
-            with change_lock:
-                return fn(*a, **kw)
-        return await run_in_threadpool(run)
+        return await run_in_threadpool(fn, *a, **kw)
 
     if oidc is not None:
         host = urlsplit(os.environ.get("LPA_BASE_URL", "").strip()).hostname
@@ -537,9 +544,11 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         end(request)
         return render(request, "signed_out.html", user=None, message="You're signed out.")
 
-    routes = [Route("/", home), Route("/cards", cards), Route("/cards/answer", answer, methods=["POST"]),
-              Route("/applied", applied), Route("/applied/undo", undo, methods=["POST"]),
-              Route("/templates", templates_page), Route("/templates/save", save_template, methods=["POST"]),
+    routes = [Route("/", home), Route("/cards", cards),
+              Route("/cards/answer", one_at_a_time(answer), methods=["POST"]),
+              Route("/applied", applied), Route("/applied/undo", one_at_a_time(undo), methods=["POST"]),
+              Route("/templates", templates_page),
+              Route("/templates/save", one_at_a_time(save_template), methods=["POST"]),
               Route("/record", record), Route("/login", login), Route("/callback", callback),
               Route("/logout", logout, methods=["POST"]),
               Mount("/static", StaticFiles(directory=HERE / "static"), name="static")]

@@ -3,6 +3,7 @@ state is refused and leaves nobody signed in."""
 import base64
 import hashlib
 import json
+import threading
 import time
 from datetime import date
 from urllib.parse import parse_qs, urlparse
@@ -331,6 +332,42 @@ def test_okta_not_answering_changes_nothing(approvers, org, caplog):
     assert signed_in(cl)                                    # an outage isn't a sign-out
     recs = [r for r in caplog.records if r.name == "lpa.web"]
     assert recs and all("\n" not in r.getMessage() and not r.exc_info for r in recs)   # one safe line
+
+
+def test_okta_is_asked_when_the_change_can_start_not_before_waiting(approvers, org, monkeypatch):
+    """Changes run one at a time. A change waiting behind a long one asks Okta about the person when its turn comes,
+    so someone turned off in Okta during the wait changes nothing."""
+    eng, cl = approvers
+    started, release, calls = threading.Event(), threading.Event(), []
+    put = store.put_template
+
+    def slow_put(c, t):
+        calls.append(t.daily_cap)
+        if len(calls) == 1:
+            started.set()
+            release.wait(30)
+        return put(c, t)
+    monkeypatch.setattr(store, "put_template", slow_put)
+    with cl:
+        token = _csrf(cl)
+        form = {"permset": "admin", "approver": "group:iam-approvers", "threshold": "0", "ceiling": "LOW",
+                "csrf": token}
+        out: dict = {}
+        first = threading.Thread(target=lambda: out.update(a=cl.post(
+            "/templates/save", data={**form, "daily_cap": "7"}, follow_redirects=False)))
+        first.start()
+        try:
+            assert started.wait(10)
+            second = threading.Thread(target=lambda: out.update(b=cl.post(
+                "/templates/save", data={**form, "daily_cap": "8"}, follow_redirects=False)))
+            second.start()
+            time.sleep(0.5)                                     # the second change is now waiting its turn
+            org.on = False                                      # and its person is turned off in Okta meanwhile
+        finally:
+            release.set()
+            first.join(30)
+        second.join(30)
+    assert out["a"].status_code == 303 and out["b"].status_code == 403 and _cap(eng) == 7 and calls == [7]
 
 
 def test_okta_is_asked_off_the_event_loop(approvers, org):

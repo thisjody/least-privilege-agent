@@ -576,3 +576,35 @@ def test_changes_from_the_dashboard_run_one_at_a_time(world, as_user, fake_apply
         for t in posts:
             t.join(30)
     assert len(fake_apply.calls) == 3 and most[0] == 1
+
+
+def test_a_double_submit_answers_once_and_says_so(world, as_user, fake_apply):
+    """The same answer sent twice (a double click): the second waits for the first, then finds the card answered.
+    It is told so, and apply is never asked again (no refusal written to the record)."""
+    started, release = threading.Event(), threading.Event()
+    real = fake_apply.approve
+
+    def slow(*a, **kw):
+        if not started.is_set():
+            started.set()
+            release.wait(30)
+        return real(*a, **kw)
+    fake_apply.approve = slow
+    form = {"class_id": "slack|member|unused", "evidence_hash": "hash-slack-v1", "answer": "rejected"}
+    with as_user("alice") as cl:
+        token = csrf_of(cl.get("/cards").text)
+        out: dict = {}
+        first = threading.Thread(target=lambda: out.update(a=cl.post("/cards/answer", data={"csrf": token, **form})))
+        first.start()
+        try:
+            assert started.wait(10)
+            second = threading.Thread(target=lambda: out.update(b=cl.post("/cards/answer",
+                                                                          data={"csrf": token, **form})))
+            second.start()
+            threading.Event().wait(0.5)
+        finally:
+            release.set()
+            first.join(30)
+        second.join(30)
+    assert len(fake_apply.calls) == 1
+    assert "Rejected." in out["a"].text and "already answered" in out["b"].text
