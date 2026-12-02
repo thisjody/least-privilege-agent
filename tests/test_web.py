@@ -3,6 +3,7 @@ import base64
 import json
 import re
 import sys
+import threading
 import types
 from datetime import date, timedelta
 
@@ -514,3 +515,101 @@ def test_approve_except_works_on_a_card_that_went_automatic_part_way(world, as_u
     assert r.status_code == 303, r.text
     assert calls and calls[0]["except_ids"] == (open_ids[0],)
     assert "Approve all 10" in page
+
+
+@pytest.mark.parametrize("path,kind,form", [
+    ("/cards/answer", "approve", {"class_id": "slack|member|unused", "evidence_hash": "hash-slack-v1",
+                                  "answer": "approved"}),
+    ("/applied/undo", "undo", {"class_id": "zoom|basic|unused"}),
+])
+def test_other_requests_are_served_while_a_change_runs(world, as_user, fake_apply, path, kind, form):
+    """Approving or undoing a large class makes Okta requests per grant and may wait out a rate limit; the
+    dashboard keeps answering everyone else meanwhile (the change runs off the event loop)."""
+    started, release = threading.Event(), threading.Event()
+    real = getattr(fake_apply, kind)
+
+    def slow(*a, **kw):
+        started.set()
+        release.wait(30)
+        return real(*a, **kw)
+    setattr(fake_apply, kind, slow)
+    with as_user("alice") as cl:
+        token = csrf_of(cl.get("/cards").text)
+        done: dict = {}
+        change = threading.Thread(target=lambda: done.update(r=cl.post(path, data={"csrf": token, **form})))
+        change.start()
+        try:
+            assert started.wait(10), "the change never started"
+            other: dict = {}
+            page = threading.Thread(target=lambda: other.update(r=cl.get("/record")))
+            page.start()
+            page.join(10)
+            assert not page.is_alive() and other["r"].status_code == 200, "a page waited on the change"
+            assert not done                                  # the change is still running
+        finally:
+            release.set()
+            change.join(30)
+        assert done["r"].status_code == 200 and fake_apply.calls and fake_apply.calls[0][0] == kind
+
+
+def test_changes_from_the_dashboard_run_one_at_a_time(world, as_user, fake_apply):
+    """Off the event loop, two answers still never run together in one process (as when they ran on it)."""
+    inside, most, lock = [0], [0], threading.Lock()
+    real = fake_apply.approve
+
+    def counting(*a, **kw):
+        with lock:
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+        threading.Event().wait(0.3)
+        with lock:
+            inside[0] -= 1
+        return real(*a, **kw)
+    fake_apply.approve = counting
+    with as_user("alice") as cl:
+        token = csrf_of(cl.get("/cards").text)
+        posts = [threading.Thread(target=cl.post, args=("/cards/answer",), kwargs={"data": {
+            "csrf": token, "class_id": cid, "evidence_hash": f"hash-{cid.split('|')[0]}-v1", "answer": "rejected"}})
+            for cid in ("slack|member|unused", "github|admin|unused", "jira|write|inactive_user")]
+        for t in posts:
+            t.start()
+        for t in posts:
+            t.join(30)
+    assert len(fake_apply.calls) == 3 and most[0] == 1
+
+
+def test_a_double_submit_answers_once_and_says_so(world, as_user, fake_apply):
+    """The same answer sent twice (a double click): the second waits for the first, then finds the card answered.
+    It is told so, and apply is never asked again (no refusal written to the record)."""
+    started, release = threading.Event(), threading.Event()
+    real = fake_apply.approve
+
+    def slow(*a, **kw):
+        if not started.is_set():
+            started.set()
+            release.wait(30)
+        return real(*a, **kw)
+    fake_apply.approve = slow
+    form = {"class_id": "slack|member|unused", "evidence_hash": "hash-slack-v1", "answer": "rejected"}
+    with as_user("alice") as cl:
+        token = csrf_of(cl.get("/cards").text)
+        out: dict = {}
+        first = threading.Thread(target=lambda: out.update(a=cl.post("/cards/answer", data={"csrf": token, **form},
+                                                                     follow_redirects=False)))
+        first.start()
+        try:
+            assert started.wait(10)
+            second = threading.Thread(target=lambda: out.update(b=cl.post("/cards/answer", data={"csrf": token, **form},
+                                                                          follow_redirects=False)))
+            second.start()
+            threading.Event().wait(0.5)
+        finally:
+            release.set()
+            first.join(30)
+        second.join(30)
+    assert len(fake_apply.calls) == 1
+
+    def flash(r):   # each response's own flash, from the session cookie it set (the shared jar keeps only the last)
+        payload = r.cookies["lpa_session"].split(".")[0]
+        return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["flash"]["text"]
+    assert flash(out["a"]).startswith("Rejected.") and "already answered" in flash(out["b"])

@@ -100,8 +100,10 @@ def approver_group(approver: str) -> str | None:
 
 
 def in_group(approver: str, groups: Iterable[str]) -> bool:
-    """Whether the sign-in's groups (the ID token's ``groups`` claim) include the group this approver names.
-    Group names match exactly."""
+    """Whether the person's groups include the group this approver names. Group names match exactly, so ``groups``
+    must hold only groups made in Okta: with Okta sign-in, before every change the dashboard takes them from
+    Okta, keeping only ``OKTA_GROUP`` (``OktaAdapter.person_now``); the sign-in's ``groups`` claim only decides which
+    buttons show. With ``LPA_DEV_USER`` they are ``LPA_DEV_GROUPS``."""
     g = approver_group(approver)
     return g is not None and any(isinstance(x, str) and x == g for x in groups)
 

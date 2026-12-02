@@ -26,6 +26,19 @@ Modelled, because the real service does it and a client must survive it:
   ``expand=user`` embeds each one's user object in ``_embedded.user``, needing only ``okta.apps.read``
   (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/applicationusers/other/listapplicationusers;
   checked live 12/1: the embedded user equals ``GET /api/v1/users/{id}``'s, and comes without ``okta.users.read``).
+- App user credentials and externalId
+  (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/applicationusers/other/assignusertoapplication):
+  the assign body takes ``id``, ``scope``, ``credentials`` and ``profile``; every other field (``externalId``,
+  ``status``, ``syncState``, ``created``, ...) is read-only and ignored. ``credentials.userName`` is the name the app
+  sees (the SAML NameID, the SWA username); an assignment created without one gets the app's user name template,
+  here the person's login (Okta's default, ``${source.login}``); a re-assign without one keeps the current one.
+  ``credentials.password`` is write-only: kept, never returned (``"password": {}`` when one is set, as in the
+  update example). ``externalId`` is set only by provisioning or import (``seed_app_user(external_id=...)``) and is
+  null on an assignment the API created.
+- A user's groups (``GET /api/v1/users/{id}/groups``) carry ``type``: ``OKTA_GROUP`` (made in Okta), ``APP_GROUP``
+  (imported from an app, such as AD or LDAP, named by that app) or ``BUILT_IN`` (Everyone)
+  (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/group). ``groups[uid]`` holds a name
+  (OKTA_GROUP; "Everyone" is BUILT_IN) or a ``(name, type)`` pair.
 - App objects: ``GET /api/v1/apps/{id}`` carries ``features``, the app's enabled provisioning features
   (``set_features(app, [...])``; ``None`` leaves the field out, as an unreadable answer).
 """
@@ -99,8 +112,10 @@ class OktaFake(BaseAdapter):
         self.family_limits = dict(family_limits or {})
         self.users: set[str] = set()
         self.people: dict[str, dict] = {}                 # uid -> {"status", "profile"} (seed_user)
-        self.groups: dict[str, list[str]] = {}            # uid -> the names of the groups they are in
+        self.groups: dict[str, list] = {}                 # uid -> their groups: a name, or (name, type)
         self.created: dict[tuple[str, str], str] = {}     # (app, uid) -> when the app user was created
+        self.creds: dict[tuple[str, str], dict] = {}      # (app, uid) -> {"userName", "password"?}
+        self.external: dict[tuple[str, str], str] = {}    # (app, uid) -> externalId (provisioning/import only)
         self.app_users: dict[str, dict[str, dict]] = {}
         self.features: dict[str, list[str] | None] = {}   # app -> its enabled provisioning features (None: absent)
         self.log: list[dict] = []
@@ -130,10 +145,14 @@ class OktaFake(BaseAdapter):
 
     # ---- seeding ----
     def seed_app_user(self, app: str, uid: str, profile: dict | None = None, scope: str = "USER",
-                      created: str = "2025-01-15T09:30:00.000Z") -> None:
+                      created: str = "2025-01-15T09:30:00.000Z", user_name: str | None = None,
+                      external_id: str | None = None) -> None:
         self.users.add(uid)
         self.app_users.setdefault(app, {})[uid] = {"scope": scope, "profile": copy.deepcopy(profile or {})}
         self.created[(app, uid)] = created
+        self.creds[(app, uid)] = {"userName": user_name or self._login(uid)}
+        if external_id:
+            self.external[(app, uid)] = external_id
 
     def seed_user(self, uid: str, status: str = "ACTIVE", profile: dict | None = None) -> None:
         self.users.add(uid)
@@ -318,7 +337,10 @@ class OktaFake(BaseAdapter):
 
     # ---- handlers ----
     def _obj(self, app: str, uid: str, a: dict) -> dict:
+        cr = self.creds.get((app, uid), {"userName": self._login(uid)})
+        creds = {"userName": cr["userName"], **({"password": {}} if "password" in cr else {})}
         return {"id": uid, "scope": a["scope"], "status": "PROVISIONED", "created": self.created.get((app, uid)),
+                "externalId": self.external.get((app, uid)), "credentials": creds,
                 "profile": copy.deepcopy(a["profile"]), "_links": {"user": {"href": f"/api/v1/users/{uid}"}}}
 
     def _h_app_users(self, req, rl, q, body, app):
@@ -346,10 +368,18 @@ class OktaFake(BaseAdapter):
             return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
         new = {"scope": body.get("scope", "USER"), "profile": copy.deepcopy(body.get("profile") or {})}
         cur = self.app_users.setdefault(app, {}).get(uid)
+        bc = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
+        cr = dict(self.creds.get((app, uid), {})) if cur is not None else {}
+        if isinstance(bc.get("userName"), str):
+            cr["userName"] = bc["userName"]
+        cr.setdefault("userName", self._login(uid))                 # the app's user name template
+        if isinstance(bc.get("password"), dict) and "value" in bc["password"]:
+            cr["password"] = bc["password"]["value"]
         self.created.setdefault((app, uid), datetime.fromtimestamp(self.clock.now(), timezone.utc)
                                 .strftime("%Y-%m-%dT%H:%M:%S.000Z"))
-        if cur != new:
+        if cur != new or self.creds.get((app, uid)) != cr:
             self.app_users[app][uid] = new
+            self.creds[(app, uid)] = cr
             self.events.append({"eventType": "application.user_membership.add", "app": app, "user": uid})
         return self._resp(req, 200, self._obj(app, uid, new), rl)
 
@@ -358,8 +388,13 @@ class OktaFake(BaseAdapter):
             return self._err(req, 404, "E0000007", f"{uid} (AppUser)", rl)
         del self.app_users[app][uid]
         self.created.pop((app, uid), None)
+        self.creds.pop((app, uid), None)
+        self.external.pop((app, uid), None)
         self.events.append({"eventType": "application.user_membership.remove", "app": app, "user": uid})
         return self._resp(req, 204, None, rl)
+
+    def _login(self, uid: str) -> str:
+        return str(self._user(uid)["profile"]["login"])
 
     def _user(self, uid: str) -> dict:
         p = self.people.get(uid, {"status": "ACTIVE", "profile": {}})
@@ -374,8 +409,11 @@ class OktaFake(BaseAdapter):
     def _h_user_groups(self, req, rl, q, body, uid):
         if uid not in self.users:
             return self._err(req, 404, "E0000007", f"{uid} (User)", rl)
-        return self._page(req, rl, q, [{"id": f"00g{i}", "type": "OKTA_GROUP", "profile": {"name": n}}
-                                       for i, n in enumerate(self.groups.get(uid, ["Everyone"]))])
+        out = []
+        for i, n in enumerate(self.groups.get(uid, ["Everyone"])):
+            name, kind = n if isinstance(n, tuple) else (n, "BUILT_IN" if n == "Everyone" else "OKTA_GROUP")
+            out.append({"id": f"00g{i}", "type": kind, "profile": {"name": name}})
+        return self._page(req, rl, q, out)
 
     def _h_get_app(self, req, rl, q, body, app):
         if app not in self.app_users:
