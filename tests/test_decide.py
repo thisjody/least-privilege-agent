@@ -368,3 +368,19 @@ def test_a_rejection_holds_only_for_its_reason(eng):
     off = [d for d in out.values() if d.key.reason == "inactive_user" and gid in d.grant_ids]
     assert off, f"{gid} (rejected as unused) was not proposed once its account was off: {sorted(out)}"
     assert not any(gid in d.grant_ids for d in out.values() if d.key.reason == "unused")
+
+
+def test_a_grant_removed_and_put_back_is_not_proposed_for_a_new_reason(eng):
+    """Blind review of cab52cd: a grant an undo put back keeps its change row, and the apply engine holds one change
+    per grant, so a new-reason class could never remove it (approved, yet nothing removed). Such a grant stays
+    answered for every reason; only an answer that changed nothing (a rejection) holds for its reason alone."""
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    with store.tx(eng) as c:                     # ga was removed under X|P|unused and put back by its undo
+        c.execute(store.changes.insert().values(grant_id="ga", class_id="X|P|unused", intent="i", done="d",
+                                                prior="{}", undo_intent="ui", undo_done="ud"))
+        c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="undone"))
+        c.execute(store.users.update().where(store.users.c.id == "a").values(active=False))
+    out = {d.cid: d for d in run(eng, chain)}
+    assert not any("ga" in d.grant_ids for d in out.values()), sorted((d.cid, d.grant_ids) for d in out.values())

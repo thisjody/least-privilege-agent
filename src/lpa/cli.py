@@ -10,6 +10,11 @@ import click
 
 from lpa import receipts, store
 
+
+def _safe(text: object) -> str:
+    """Text from a record or from Okta, printed without control characters (no terminal escapes)."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
 SYSTEM = {"user": "system", "agent": "lpa"}
 
 
@@ -232,7 +237,7 @@ def decide(db, today, org):
         _fresh_adapter(eng, "okta")
     out = decide_mod.decide(eng, chain, today=_today(today))
     for d in out:
-        click.echo(f"{d.route:5} {d.severity:4} {d.replay.k:>4} of {d.replay.n:<5} {d.key.id()}  {d.why}")
+        click.echo(_safe(f"{d.route:5} {d.severity:4} {d.replay.k:>4} of {d.replay.n:<5} {d.key.id()}  {d.why}"))
 
 
 @main.command()
@@ -317,7 +322,9 @@ def export(db, out):
     """Write the signed record to OUT (JSON lines) and the public key to OUT.pub.pem, for offline checking."""
     eng, chain = _ctx(db)
     rs = chain.all()
-    with open(out, "w") as f:
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)                       # owner only, whatever the umask or an existing file's mode
+    with os.fdopen(fd, "w") as f:
         for r in rs:
             f.write(receipts.canonical(r).decode() + "\n")
     with open(out + ".pub.pem", "wb") as f:
@@ -363,7 +370,7 @@ def verify(record, public_key, anchor_dir):
             problems.append("no anchors found in that directory")
     if problems:
         for p in problems:
-            click.echo(p, err=True)
+            click.echo(_safe(p), err=True)
         sys.exit(1)
     click.echo(f"ok: {len(rs)} records, all signed, chain intact" + (" and matching every anchor" if anchor_dir else ""))
 

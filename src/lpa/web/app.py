@@ -356,6 +356,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         cid, ans = field(form, "class_id"), field(form, "answer")
         if ans not in ANSWERS:
             raise HTTPException(400, "Unknown answer.")
+        ev = field(form, "evidence_hash")
+        if not (0 < len(ev) <= 128 and ev.isascii() and ev.isprintable()):   # it goes into a signed receipt
+            raise HTTPException(400, "This card's evidence isn't recognised. Reload the page and try again.")
         with eng.connect() as c:
             row = c.execute(select(store.classes).where(store.classes.c.id == cid)).mappings().first()
             t = store.get_template(c, ClassKey.parse(cid).permset) if row else None

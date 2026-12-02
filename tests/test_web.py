@@ -741,3 +741,13 @@ def test_a_slow_upload_does_not_hold_up_other_changes(world, monkeypatch, fake_a
             return r
     r = anyio.run(main)
     assert r.status_code in (200, 303), r.text
+
+
+def test_an_answer_with_an_outsized_evidence_hash_is_refused(as_user, fake_apply):
+    """Security scan of 27fd2bd, F3: the evidence hash from the form goes into a signed receipt, so one that isn't
+    hash-shaped (here 10,000 characters) is refused before apply, and the record doesn't grow."""
+    cl = as_user("alice")
+    tok = csrf_of(cl.get("/cards").text)
+    r = cl.post("/cards/answer", data={"csrf": tok, "class_id": "slack|member|unused", "evidence_hash": "a" * 10_000,
+                                       "answer": "rejected"}, follow_redirects=False)
+    assert r.status_code == 400 and not fake_apply.calls
