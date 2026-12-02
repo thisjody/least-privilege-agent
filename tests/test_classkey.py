@@ -60,6 +60,8 @@ def test_decide_twice_with_separators_in_the_role(tmp_path):
         store.put_users(c, [User(f"u{i}", "employee", "eng") for i in range(len(roles))])
         store.put_grants(c, [Grant(f"g{i}", f"u{i}", "0oa1", r, "read", granted_on=OLD) for i, r in enumerate(roles)])
         store.put_usage(c, [("x", "0oa1", date(2025, 1, 1)), ("x", "0oa1", date(2025, 12, 30))])
+        # unused is measured on the app's own fully read days (fix/c2-history), so the year is recorded as read
+        store.put_coverage(c, ["0oa1"], store.days_between(date(2025, 1, 1), date(2025, 12, 30)))
         for r in roles:
             store.put_template(c, Template(r, "pat"))
     chain = Chain(eng, Signer.generate())
