@@ -678,8 +678,63 @@ def test_a_post_with_no_session_is_refused_before_its_body_is_read(as_user, monk
 
 def test_an_oversized_form_is_refused_unread(as_user):
     """Security scan F5: a form body past the cap is refused (413) on its Content-Length, never read."""
+    from lpa.web.app import FORM_LIMIT
     cl = as_user("alice")
     tok = csrf_of(cl.get("/cards").text)
-    body = f"csrf={tok}&pad=".encode() + b"a" * (300 * 1024)
+    body = f"csrf={tok}&pad=".encode() + b"a" * (FORM_LIMIT + 1)
     r = cl.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
     assert r.status_code == 413
+
+
+def test_a_large_card_answer_is_not_refused_for_its_size(as_user, fake_apply):
+    """Blind review of 8a6153d: "Show all" on a card of thousands of accounts posts a shown= and keep= field each
+    (about 110 bytes an Okta account). A 1 MiB answer is read, not refused as too large."""
+    cl = as_user("alice")
+    tok = csrf_of(cl.get("/cards").text)
+    ids = [f"okta:0oa{'a' * 17}:00u{i:017d}" for i in range(5000)]      # Okta-shaped grant ids, 5,000 accounts
+    body = "&".join([f"csrf={tok}"] + [f"shown={g}&keep={g}" for g in ids]).encode()
+    assert len(body) > 256 * 1024
+    r = cl.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 200
+
+
+def test_a_slow_upload_does_not_hold_up_other_changes(world, monkeypatch, fake_apply):
+    """Blind review of 8a6153d: a change's form is read before it queues for its turn, so one slow upload holds
+    up only itself, never every approval, undo and template edit behind it."""
+    import anyio
+    import httpx
+    from lpa.web.app import create_app
+    monkeypatch.setenv("LPA_DEV_USER", "alice")
+    for v in ("OKTA_ORG_URL", "LPA_SESSION_SECRET"):
+        monkeypatch.delenv(v, raising=False)
+    eng, chain = world
+    app = create_app(eng, chain, adapter=object(), today=TODAY)
+
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+            tok = csrf_of((await c.get("/cards")).text)
+            gate = anyio.Event()
+            head = f"csrf={tok}&class_id=slack%7Cmember%7Cunused&evidence_hash=hash-slack-v1&answer=".encode()
+
+            async def slow_body():
+                yield head
+                await gate.wait()
+                yield b"rejected"
+
+            async def slow_post():
+                await c.post("/cards/answer", content=slow_body(), headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "content-length": str(len(head) + len(b"rejected"))})
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(slow_post)
+                await anyio.sleep(0.3)                       # the slow upload is under way
+                try:
+                    with anyio.fail_after(5):
+                        r = await c.post("/cards/answer", data={
+                            "csrf": tok, "class_id": "github|admin|unused", "evidence_hash": "hash-github-v1",
+                            "answer": "rejected"}, follow_redirects=False)
+                finally:
+                    gate.set()
+            return r
+    r = anyio.run(main)
+    assert r.status_code in (200, 303), r.text

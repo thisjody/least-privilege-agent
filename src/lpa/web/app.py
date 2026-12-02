@@ -45,7 +45,8 @@ SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
 SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active; Okta is also asked about the person before each change
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
-FORM_LIMIT = 256 * 1024  # bytes: the largest form body read (a template page with every app fits well inside)
+FORM_LIMIT = 16 * 1024 * 1024  # bytes: the largest form body read (a card answered with "Show all" costs about
+                               # 110 bytes an account, so about 140,000 accounts fit)
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
 CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (after a small step back)
 ANSWERS = ("approved", "approved_except", "rejected")
@@ -232,6 +233,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     def one_at_a_time(handler: Any) -> Any:
         async def serial(request: Request) -> Response:
+            await checked_form(request)   # read and check the body before queuing: a slow upload holds up only itself
             async with change_lock:
                 return await handler(request)
         return serial
@@ -307,7 +309,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             raise HTTPException(411, "A form needs its length stated.")
         if int(n) > FORM_LIMIT:
             raise HTTPException(413, "That form is too large.")
-        form = await request.form()
+        form = await request.form(max_fields=FORM_LIMIT // 16)   # "Show all" sends two fields an account
         got = form.get("csrf")
         if not (want and isinstance(got, str) and hmac.compare_digest(want.encode(), got.encode())):
             raise HTTPException(403, "This form has expired. Reload the page and try again.")
