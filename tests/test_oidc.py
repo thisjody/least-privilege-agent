@@ -436,3 +436,11 @@ def test_sign_out_reads_only_a_small_form(client, fake):
     body = f"csrf={tok}&pad=".encode() + b"a" * (128 * 1024)
     r = client.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
     assert r.status_code == 413
+
+
+def test_signed_out_pages_name_no_apps(client, fake):
+    """Security scan of 8a6153d, F3: the history header (each app and its dates) shows only to someone signed in."""
+    begin(client, fake)
+    r = client.get("/callback?error=access_denied&state=nope")
+    assert r.status_code == 403
+    assert 'class="history' not in r.text
