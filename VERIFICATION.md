@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `6125645` (the fifth round merged, three scans and three reviews of the fix diffs): **393 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `4139ee2` (the fifth round merged, three scans and four reviews of the fix diffs): **392 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -206,8 +206,9 @@ back and that template switched to asking first.
   (a change now checks the sign-in first, and sign-out reads at most 4 KiB; both tests red on the old code); and the
   large-answer test now posts a card answer rather than a sign-out.
 - **Security scan of the changes `8a6153d..ea3faa6`** (claude-security, scan changes, medium; verified): 1 medium,
-  many concurrent 16 MiB forms exhausting memory; fixed in `6125645` (forms over 1 MiB parsed two at a time; test red
-  first).
+  many concurrent 16 MiB forms exhausting memory. A fix (big forms parsed two at a time) was reviewed blind and
+  failed: it let slow uploads hold the change lock again, and didn't bound forms under 1 MiB. It was reverted;
+  the memory limit is listed below.
 - **Security scan of `8a6153d`** (claude-security 0.13.1, whole repository, medium effort; verified, 39 of 39
   researchers returned): 2 medium, 2 low. The change lock held while a body was read (already fixed in `992b87d`);
   signed-out pages showing the history header, with each app and its dates (fixed in `4139ee2`, test red first); two
@@ -325,9 +326,10 @@ back and that template switched to asking first.
   then treats it as set by hand (so a later template or email change no longer reaches it) wasn't checked live.
 - The agent's gate takes its org from `LPA_ORG` (or `OKTA_ORG_URL`) without checking what the database holds, so
   `propose` doesn't refuse the fake org on a database of Okta grants the way the other commands do.
-- A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on lid).
-  Forms over 1 MiB are parsed two at a time (`6125645`), so that stays near 280 MB however many are sent; the
-  others wait, unread.
+- A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on lid), and
+  nothing limits how many are parsed at once, so one person sending many at once can exhaust the dashboard's memory
+  (a restart signs everyone out). Bounding it in the app was tried and taken out: it let slow uploads hold up every
+  change. Put a request-size and concurrency limit in a proxy in front.
 - The form cap reads the stated `Content-Length`. The server in the lock file (uvicorn with h11) refuses a chunked
   body that also states a length and stops a longer body at the stated length (checked on lid); another server or
   a proxy in front should do the same.
