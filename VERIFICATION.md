@@ -21,6 +21,20 @@ interleavings and check the invariant after every step. The apply test checks, a
 makes a removal, and that every change was allowed when it was made. It runs in one thread; the case of an undo
 landing while a removal is on its way to the org has its own test (the removal is recorded and then put back).
 
+**The old intermittent failure was a timeout.** The apply property test failed twice in roughly 8 to 11
+full-suite runs, with Hypothesis "inconsistent data generation" ("the second run stopped drawing earlier than the
+first run"; steps `ApplyMachine()`, `teardown()`). The run that failed took 218 s against the usual ~150 s, and
+only the last lines of its output were kept. In 12 full runs the test took 52 to 65 s, and the suite's limit was
+120 s. With the test and three busy loops pinned to one core (`taskset -c 3`) on `31ec88e`, it failed at the 120 s
+limit with that same error, those same steps, and `Failed: Timeout (>120.0s)` about 50 lines above the end.
+Lowering the limit to 27 s and 41 s gave the same error, and 8 s and 13 s gave its mirror ("drew more data"), each
+with the timeout further up. The mechanism is inferred from those reproductions, not from the lost log:
+pytest-timeout raised inside a running example, Hypothesis counted it as a failure, and the example stopped at a
+different point than another that began the same way. The test now has its own 600 s limit. Under the same squeeze
+it passed (192 s, one run, on `3967339`; `5c73856` changes only its comment), and on `5c73856` it passed 12
+full-suite runs in a row (318 passed, 6 skipped each). The 15 earlier clean runs predate the fix. The reproduction
+needed no change to the apply code.
+
 ## Fakes that are shown to fail
 
 A fake only proves something if the test using it fails when the code is wrong. For each check below, the fault was
@@ -121,6 +135,16 @@ taxprep alone because their usage history ends months before today. Four gave to
 date, not the `--today` the run was given (2026-11-26): the prompt doesn't name the date, so the model takes it from
 its environment. It didn't change what was proposed (the history ends in May and June either way).
 
+**Import cost, measured on the fake** (`dfdf636`). People come embedded in the assignment pages
+(`expand=user`, 500 a page; `dfdf636`), so an import is one request per 500 assignments. Against the fake with
+the test org's own per-endpoint limits (50 a minute for app-user pages, 1000 for user reads): 10,000 people and
+17,000 assignments over 3 apps took 34 requests and no rate-limit wait (before: 10,085 requests and 600 s of
+waiting); 2,000 people took 7 (before: 2,017 and 60 s). Live on the test org the import made 4 requests, loaded the
+same 8 assignments and 6 people, and the embedded people matched a per-person read field for field; with pages
+forced down to 2, Okta's next links kept `expand=user` and every later page carried its people. The fake's
+requests take no time, so real wall time at that size isn't measured; a page Okta sends without the person falls
+back to one read for that person.
+
 **The demo, from a fresh clone** (`915fe6f`, then again after the docs fixes): every number in the README's "What
 one run looks like" matched. `scripts/demo.sh --serve-as it.lead` then undid an automatic class: all 500 grants came
 back and that template switched to asking first.
@@ -189,68 +213,35 @@ back and that template switched to asking first.
 
 ## Not covered
 
-- **Eight agent runs, on one seeded org.** The model's choices could vary between runs; the guarantees don't depend
-  on them (every call is checked). Eight runs (three earlier, five on `3dc40ca`) gave the same call counts, proposals,
-  routes and record size; only the summary's wording varied. That is still a small sample, all on the same seed and the same
-  model, and the model isn't told the run's date (it uses the machine's).
-- **The real-org path, live, on a small test org:** 6 people, 3 apps, one group. The dashboard's Okta sign-in ran live
-  for one person named as approver; a group approver through the ID token's `groups` claim didn't (the test app has no
-  groups claim filter; before a change the groups are read from Okta's API: that read ran live, but its answer wasn't
-  checked against an expected group). An automatic removal
-  against the org (which needs history the test org doesn't have) wasn't run live, and neither was an approval that
-  removes access through the dashboard (the live run rejected its card).
-- **What Okta can't say.** A deactivated person who is still assigned counts as assigned; a contractor counts as
-  ended only once the account is off (Okta has no contract end date); a service or break-glass account is only
-  recognised by its `userType`. The OAuth person check needs Okta user ids or `okta.users.read`.
-- **Usage is sign-ins.** Access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The
-  replay measures how often that mattered in the past; it can't see what the logs never held.
-- **A grant an undo put back isn't proposed again.** Its age is kept (a grant's age counts from when it was first
-  given, and the import keeps that date through the undo's restore), but the undo is the answer for that grant: decide
-  doesn't propose it again (`test_an_undo_part_way_releases_the_grants_it_never_changed`), and the apply engine holds
-  one change per grant. Taking it away later is a person's call in Okta. The restore is told apart by date: an
-  assignment someone else makes within a day of the undo also keeps the old date. A database that re-imported after
-  an undo before this fix keeps the undo's date for that grant.
-- **An import running while a change is applied** can mark that grant present again until the next import.
-- **Import cost, measured on the fake, not on a large real org.** People come embedded in the assignment pages
-  (`expand=user`, 500 a page; `dfdf636`), so an import is one request per 500 assignments. Against the fake with
-  the test org's own per-endpoint limits (50 a minute for app-user pages, 1000 for user reads): 10,000 people and
-  17,000 assignments over 3 apps took 34 requests and no rate-limit wait (before: 10,085 requests and 600 s of
-  waiting); 2,000 people took 7 (before: 2,017 and 60 s). Live on the test org the import made 4 requests, loaded the
-  same 8 assignments and 6 people, and the embedded people matched a per-person read field for field; with pages
-  forced down to 2, Okta's next links kept `expand=user` and every later page carried its people. The fake's
-  requests take no time, so real wall time at that size isn't measured; a page Okta sends without the person falls
-  back to one read for that person.
-- **A sign-in outlasts its revocation only for viewing.** Before every change (answer, undo, template edit) the
-  dashboard asks Okta whether the person's account is on and which groups they are in, so someone turned off or taken
-  out of the approver group changes nothing from then on (run live: a suspended approver's next change was refused);
-  if Okta doesn't answer, the change is refused. Pages can still be viewed until the sign-in's hour is up, or until the
-  person's next attempted change ends the sign-in. A copied session cookie works, for viewing and for changes as that
-  person, until the person signs out, the hour is up, or the dashboard restarts; once Okta has turned the person off,
-  the copy can only view, and only until a change is attempted with either copy. Sign-ins are held in the dashboard's memory, so it runs as one process.
-  **A receipt changed after it was checked** shows on the record page at the next full check, up to a minute
-  later (`lpa verify` checks everything, every time).
-- **Anchors are only as independent as their bucket.** In the live check the bucket was ours; in a deployment it
-  should belong to whoever checks the record.
-- **One process changing access at a time, on SQLite.** A transaction's reads there aren't isolated from another
-  process's commit. So an undo or a template switched off in the same moment as an automatic removal can let that
-  one removal through: it is on the record, and `lpa reconcile` puts it back if the class was undone. A removal that
-  lands after an undo is likewise put back by the next `lpa reconcile`, so run it on a schedule; the undo message
-  says so when it stopped a removal. The daily cap holds
-  for one `lpa auto` at a time.
-- **A removal already on its way** when its person signs in again still finishes; the next decide stops the rest.
-- **An approved card for an app that turned provisioning on afterwards** stops: nothing more is removed, and the
-  card stays approved. Answering it again (after a new decide, with the warning) isn't built.
-- **The old intermittent failure reproduces as a timeout.** The apply property test failed twice in roughly 8 to 11
-  full-suite runs, with Hypothesis "inconsistent data generation" ("the second run stopped drawing earlier than the
-  first run"; steps `ApplyMachine()`, `teardown()`). The run that failed took 218 s against the usual ~150 s, and
-  only the last lines of its output were kept. In 12 full runs the test took 52 to 65 s, and the suite's limit was
-  120 s. With the test and three busy loops pinned to one core (`taskset -c 3`) on `31ec88e`, it failed at the 120 s
-  limit with that same error, those same steps, and `Failed: Timeout (>120.0s)` about 50 lines above the end.
-  Lowering the limit to 27 s and 41 s gave the same error, and 8 s and 13 s gave its mirror ("drew more data"), each
-  with the timeout further up. The mechanism is inferred from those reproductions, not from the lost log:
-  pytest-timeout raised inside a running example, Hypothesis counted it as a failure, and the example stopped at a
-  different point than another that began the same way. The test now has its own 600 s limit. Under the same squeeze
-  it passed (192 s, one run, on `3967339`; `5c73856` changes only its comment), and on `5c73856` it passed 12
-  full-suite runs in a row (318 passed, 6 skipped each). The 15 earlier clean runs predate the fix. The reproduction
-  needed no change to the apply code.
-- **Not run:** soak, load or mutation testing. No claim here depends on them.
+**What Okta can't tell us**
+- A deactivated person who is still assigned counts as assigned; a contractor counts as ended only once the account
+  is off (Okta has no contract end date); a service or break-glass account is recognised only by its `userType`.
+- Usage is sign-ins: access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The replay
+  measures how often that mattered in the past; it can't see what the logs never held.
+- The OAuth person check needs Okta user ids or `okta.users.read`.
+
+**Limits by design**
+- One process changes access at a time, on SQLite. An undo or a template switched off in the same moment as an
+  automatic removal can let that one removal through; it is on the record, and `lpa reconcile` (run it on a schedule)
+  puts it back. The daily cap holds for one `lpa auto` at a time.
+- A removal already on its way when its person signs in again still finishes; the next decide stops the rest.
+- An import running while a change is applied can mark that grant present again until the next import.
+- An approved card for an app that turned provisioning on afterwards stops, and stays approved; answering it again
+  isn't built.
+- A grant an undo put back keeps its original age but isn't proposed again: the undo is the answer for that grant,
+  and taking it away later is a person's call in Okta. The restore is told apart by date, so an assignment someone
+  else makes within a day of the undo also keeps the old date.
+- After a sign-in is revoked, the person can still view pages until the hour is up; every change re-asks Okta first
+  and is refused. A copied session cookie works as that person until sign-out, the hour, or a restart. Sign-ins live
+  in the dashboard's memory, so it runs as one process.
+- A receipt changed after it was checked shows on the record page at the next full check, up to a minute later
+  (`lpa verify` checks everything, every time).
+- Anchors are only as independent as their bucket; in a deployment it should belong to whoever checks the record.
+
+**Not yet run**
+- A large real org: import cost is measured on the fake only (see Import cost above); the live test org is 6 people,
+  3 apps, one group.
+- Live on the org: a group approver through the ID token's `groups` claim, an approval that removes access through
+  the dashboard, and an automatic removal (the test org has no history for one).
+- More agent runs: eight so far, same seed and model, same outcome each time; the model isn't told the run's date
+  and uses the machine's.
