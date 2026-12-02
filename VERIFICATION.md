@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `ecf1061` (the fifth round merged, three scans, four reviews of the fix diffs and the final review): **394 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `57f6682` (after the final review and scan, and their fixes): **399 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -189,9 +189,15 @@ back and that template switched to asking first.
 ## Reviews
 
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
+- **Security scan of `27fd2bd`** (claude-security 0.13.1, whole repository, medium; verified, 45 of 45 researchers
+  returned): 5 medium, 2 low. Fixed in `57f6682`, each test red first: an answer's evidence hash written whole into a
+  receipt (now refused unless hash-sized); `lpa verify` and `lpa decide` printing record and Okta text with its
+  control characters (now stripped); an exported record readable by other local users (now owner-only). Limits below:
+  memory under many large forms, the stated length, and the change lock held while Okta answers.
 - **Blind review of `27fd2bd`** (whole tree, the candidate before this one): one high, fixed in `ecf1061` with a
   test red first: rejecting a grant as unused kept it out of every later class, so it was never proposed when its
-  account was turned off (an answer now holds for its reason only). The apply engine's app lookup moved to the class
+  account was turned off (an answer now holds for its reason only, unless the grant has a removal on record: the
+  review of that fix found an undone grant could be re-proposed and then never removed; fixed in `57f6682`). The apply engine's app lookup moved to the class
   key's own parser (test red first). The rest are limits below (reconcile finishing an approval, direct-plus-group
   assignments, the dashboard's "today", two messages, the cookie size) or doc fixes (the `privilege` attribute, the
   replay on apps Okta never logs, the demo's class count).
@@ -352,6 +358,9 @@ back and that template switched to asking first.
   only" with every box checked is refused with a "the card may have changed" message.
 - The session cookie holds up to 200 group names; with a broad groups-claim filter it can pass a browser's 4 KB
   cookie limit, and sign-in loops back to Okta. Filter the claim to the approver groups.
+- Every change waits its turn behind one lock, and each asks Okta about the person while it holds it, so a signed-in
+  person sending many changes at once (even one who isn't an approver) slows every other change. Rate-limit at the
+  proxy.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - An approval stands until its class is done: each later `lpa reconcile` tries again any grant the approval
