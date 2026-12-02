@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `57f6682` (after the final review and scan, and their fixes): **399 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `57f6682` (the code of this commit; after the final review and scan, and their fixes): **399 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -361,6 +361,11 @@ back and that template switched to asking first.
 - Every change waits its turn behind one lock, and each asks Okta about the person while it holds it, so a signed-in
   person sending many changes at once (even one who isn't an approver) slows every other change. Rate-limit at the
   proxy.
+- A grant with a removal on record is never proposed again, for any reason: if an admin gives that access back by
+  hand, lpa doesn't review it again (the apply engine holds one change per grant). Rarely, a grant whose removal is
+  still in flight under an open class and whose account then turns off can show on a second card that can't remove it.
+- `lpa propose --agent` prints the model's own summary as it comes; the other commands print record and Okta text
+  without control characters.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - An approval stands until its class is done: each later `lpa reconcile` tries again any grant the approval
