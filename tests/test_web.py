@@ -692,10 +692,13 @@ def test_a_large_card_answer_is_not_refused_for_its_size(as_user, fake_apply):
     cl = as_user("alice")
     tok = csrf_of(cl.get("/cards").text)
     ids = [f"okta:0oa{'a' * 17}:00u{i:017d}" for i in range(5000)]      # Okta-shaped grant ids, 5,000 accounts
-    body = "&".join([f"csrf={tok}"] + [f"shown={g}&keep={g}" for g in ids]).encode()
+    body = "&".join([f"csrf={tok}", "class_id=slack%7Cmember%7Cunused", "evidence_hash=hash-slack-v1",
+                     "answer=rejected"] + [f"shown={g}&keep={g}" for g in ids]).encode()
     assert len(body) > 256 * 1024
-    r = cl.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
-    assert r.status_code == 200
+    r = cl.post("/cards/answer", content=body, follow_redirects=False,
+                headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code in (200, 303), r.text
+    assert fake_apply.calls and fake_apply.calls[0][0] == "approve"
 
 
 def test_a_slow_upload_does_not_hold_up_other_changes(world, monkeypatch, fake_apply):

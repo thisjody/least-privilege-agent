@@ -407,3 +407,32 @@ def test_okta_sign_in_needs_an_org_it_can_ask(tmp_path, okta_env):
     eng = store.connect(f"sqlite:///{tmp_path}/n.db")
     with pytest.raises(RuntimeError, match="--org okta"):
         create_app(eng, Chain(eng, Signer.generate()), adapter=object(), today=date(2026, 11, 26))
+
+
+def _anonymous_with_a_token(client, fake) -> str:
+    """A session that was never signed in but holds a CSRF token (a refused sign-in renders a page, which issues one)."""
+    import base64
+    import json
+    begin(client, fake)
+    client.get("/callback?error=access_denied&state=nope")
+    payload = client.cookies["lpa_session"].split(".")[0]
+    return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["csrf"]
+
+
+def test_a_change_from_a_session_never_signed_in_goes_to_sign_in_unread(client, fake, monkeypatch):
+    """Blind review of a73d66a: a change route checks the sign-in before it reads a body, so an anonymous session
+    holding a CSRF token can't make the dashboard parse a large form."""
+    from starlette.requests import Request
+    tok = _anonymous_with_a_token(client, fake)
+    parsed, orig = [], Request.form
+    monkeypatch.setattr(Request, "form", lambda self, *a, **k: parsed.append(1) or orig(self, *a, **k))
+    r = client.post("/cards/answer", data={"csrf": tok, "pad": "a" * 1000}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login" and not parsed
+
+
+def test_sign_out_reads_only_a_small_form(client, fake):
+    """Blind review of a73d66a: /logout needs only its token, so its body is capped small (anyone may post it)."""
+    tok = _anonymous_with_a_token(client, fake)
+    body = f"csrf={tok}&pad=".encode() + b"a" * (128 * 1024)
+    r = client.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 413

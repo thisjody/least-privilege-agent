@@ -45,6 +45,7 @@ SAMPLE = 8            # grants shown per card before "show all"
 RECORD_LIMIT = 50     # latest records shown
 SIGN_IN_FOR = 3600    # seconds a sign-in lasts, however active; Okta is also asked about the person before each change
 FULL_CHECK_EVERY = 60  # seconds between full checks of the record; new receipts are checked on every visit
+SMALL_FORM = 4 * 1024  # bytes: a form that carries only its token (sign-out), which anyone may post
 FORM_LIMIT = 16 * 1024 * 1024  # bytes: the largest form body read (a card answered with "Show all" costs about
                                # 110 bytes an account, so about 140,000 accounts fit)
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
@@ -233,6 +234,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     def one_at_a_time(handler: Any) -> Any:
         async def serial(request: Request) -> Response:
+            who(request)                  # signed in first: a session never signed in gets no body read
             await checked_form(request)   # read and check the body before queuing: a slow upload holds up only itself
             async with change_lock:
                 return await handler(request)
@@ -298,7 +300,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             tok = request.session["csrf"] = secrets.token_urlsafe(32)
         return tok
 
-    async def checked_form(request: Request) -> Any:
+    async def checked_form(request: Request, limit: int = FORM_LIMIT) -> Any:
         """The posted form, once its CSRF token matches the session's. A POST from a session that was never issued
         a token is refused before its body is read, and a body over FORM_LIMIT (or of unstated length) unread."""
         want = request.session.get("csrf")
@@ -307,9 +309,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         n = request.headers.get("content-length", "")
         if not n.isdigit():
             raise HTTPException(411, "A form needs its length stated.")
-        if int(n) > FORM_LIMIT:
+        if int(n) > limit:
             raise HTTPException(413, "That form is too large.")
-        form = await request.form(max_fields=FORM_LIMIT // 16)   # "Show all" sends two fields an account
+        form = await request.form(max_fields=max(16, limit // 16))   # "Show all" sends two fields an account
         got = form.get("csrf")
         if not (want and isinstance(got, str) and hmac.compare_digest(want.encode(), got.encode())):
             raise HTTPException(403, "This form has expired. Reload the page and try again.")
@@ -572,7 +574,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         return back("/cards")
 
     async def logout(request: Request) -> Response:
-        await checked_form(request)
+        await checked_form(request, limit=SMALL_FORM)
         end(request)
         return render(request, "signed_out.html", user=None, message="You're signed out.")
 
