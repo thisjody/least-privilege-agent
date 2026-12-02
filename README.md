@@ -8,7 +8,7 @@ Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes 
   - A class goes automatically only if its permission set's template allows it, it isn't high-risk, its break rate is inside the template's limit, and there are enough past cases to trust.
   - Everything else is one card for that permission set's approver, riskiest first.
 - **The agent can't change anything.** It has no tool that removes access. Every call it makes is checked for a named person: the agent's own permissions in OpenFGA, and the person's access to the app asked of the org (Okta) live, on that same call. Any error is a no.
-- **Everything is on the record.** Every call, decision, approval, change and undo is a signed, hash-chained record that anyone can check offline with the public key. Undo is one click.
+- **Everything is on the record.** Every call, decision, approval, change and undo is a signed, hash-chained record that anyone can check offline with the public key. On its own that proves the record is intact under the key shipped with it; anchors kept by whoever checks the record (below) also prove the key holder didn't rewrite it. Undo is one click.
   - **The drift guard:** undoing an automatic class turns that template's automatic removal off.
 
 ## Run the demo (about 2 minutes, no accounts needed)

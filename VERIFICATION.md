@@ -286,6 +286,13 @@ back and that template switched to asking first.
 - A receipt changed after it was checked shows on the record page at the next full check, up to a minute later
   (`lpa verify` checks everything, every time).
 - Anchors are only as independent as their bucket; in a deployment it should belong to whoever checks the record.
+- A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
+  class tries it again; if an admin has given it back since, reconcile removes it again under the old approval. Run
+  `lpa decide` before reconcile when access is given back on purpose, or reject the card.
+- Automatic removals in a class that was later switched to ask first, re-routed to a card and rejected can't be undone
+  from lpa; put them back in Okta (the record lists each one).
+- The replay counts a grant we removed as a case that didn't break at the cuts after its removal, so a class's break
+  rate leans lower as removals accumulate.
 
 **Not yet run**
 - Postgres beyond opening, upgrading and importing sign-ins: decide, apply and the dashboard run on SQLite only.
