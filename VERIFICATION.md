@@ -189,6 +189,8 @@ back and that template switched to asking first.
 ## Reviews
 
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
+- **Security scan of the changes `27fd2bd..e321f5f`** (claude-security, scan changes, medium; verified): no findings.
+  A blind review of `cab52cd..e321f5f` found nothing blocking; its three lows are limits below.
 - **Security scan of `27fd2bd`** (claude-security 0.13.1, whole repository, medium; verified, 45 of 45 researchers
   returned): 5 medium, 2 low. Fixed in `57f6682`, each test red first: an answer's evidence hash written whole into a
   receipt (now refused unless hash-sized); `lpa verify` and `lpa decide` printing record and Okta text with its
