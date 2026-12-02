@@ -329,7 +329,8 @@ back and that template switched to asking first.
   body that also states a length and stops a longer body at the stated length (checked on lid); another server or
   a proxy in front should do the same.
 - The record page's full check runs under one lock at most once a minute; while it runs, other viewers' record
-  checks wait on it and hold a worker thread each.
+  checks wait on it, each holding a worker thread, so a signed-in viewer reloading it many times at once can stall
+  other pages and changes until that check ends.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
