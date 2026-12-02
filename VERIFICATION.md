@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `735546b` (the fifth round merged): **385 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `98f3f77` (the fifth round merged, and the scan's F5 fix): **387 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -189,6 +189,17 @@ back and that template switched to asking first.
 ## Reviews
 
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
+- **Blind review of `35d2d83`** (a reviewer with no context on how it was built, reading the whole tree): 11
+  findings. Fixed in the fifth round, each with a failing test first: unused measured on all apps' history at once,
+  so an app with none, or a collector that stopped, went automatic (now per app, and only up to where that app's
+  history ends); commands defaulting to the fake org on Okta data; a `|` or `#` in a role crashing decide; Postgres
+  stores failing to upgrade (now run on a real Postgres); undo dropping the app user name; approvals blocking the
+  dashboard; approver groups matched by name across group types. Three are limits below (reconcile after access is
+  given back, undo after a rejected re-route, the replay counting our own removals).
+- **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `35d2d83`; verified, 44 of 44
+  researchers returned): 5 findings, all low. A role with `|` or `#` crashing decide (the same as the blind review's,
+  fixed); a form POST read in full before any check (fixed in `98f3f77`: no token, no read; over 256 KiB, refused);
+  three limits below (dev mode on this machine, a permission set changed after approval, the OpenFGA port).
 - **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `7fa28b0`): 7 findings confirmed by
   its verifiers (0 critical, 0 high, 1 medium, 6 low), all fixed in `58f5873`:
   - a dashboard sign-in lasts one hour however active, then Okta is asked again;
@@ -290,6 +301,12 @@ back and that template switched to asking first.
 - A receipt changed after it was checked shows on the record page at the next full check, up to a minute later
   (`lpa verify` checks everything, every time).
 - Anchors are only as independent as their bucket; in a deployment it should belong to whoever checks the record.
+- Dev mode (`LPA_DEV_USER`) has no sign-in: anyone who can reach the dashboard on this machine acts as that user.
+  It answers only on loopback; it is for trying the demo, never for a real org.
+- An approved card removes each grant as it is now; if a grant's permission set changed in Okta after the card was
+  decided, it is still removed under that approval until the next decide re-groups it.
+- The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
+  where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
   class tries it again; if an admin has given it back since, reconcile removes it again under the old approval.
 - Automatic removals in a class that was later switched to ask first, re-routed to a card and rejected can't be undone
