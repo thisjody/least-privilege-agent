@@ -349,3 +349,22 @@ def test_lpa_auto_decides_again_before_removing(eng, tmp_path, monkeypatch):
     with eng.connect() as c:
         present = dict(c.execute(select(store.grants.c.id, store.grants.c.present)).all())
     assert present["ga"] and not present["gf"]
+
+
+def test_a_rejection_holds_only_for_its_reason(eng):
+    """Blind review of 27fd2bd: rejecting "unused" for a grant keeps it out of later "unused" classes only. When the
+    person's account is turned off afterwards, the grant is proposed again for that new reason."""
+    build(eng)
+    chain = Chain(eng, Signer.generate())
+    run(eng, chain)
+    first = next(r for r in rows(eng) if r["id"] == "X|P|unused")
+    gid = json.loads(first["grant_ids"])[0]
+    with eng.connect() as c:
+        uid = c.execute(select(store.grants.c.user).where(store.grants.c.id == gid)).scalar_one()
+    with store.tx(eng) as c:
+        c.execute(store.classes.update().where(store.classes.c.id == "X|P|unused").values(state="rejected"))
+        c.execute(store.users.update().where(store.users.c.id == uid).values(active=False))
+    out = {d.cid: d for d in run(eng, chain)}
+    off = [d for d in out.values() if d.key.reason == "inactive_user" and gid in d.grant_ids]
+    assert off, f"{gid} (rejected as unused) was not proposed once its account was off: {sorted(out)}"
+    assert not any(gid in d.grant_ids for d in out.values() if d.key.reason == "unused")

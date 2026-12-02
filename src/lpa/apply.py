@@ -54,7 +54,7 @@ def _changes(c: Connection, cid: str) -> list[dict]:
 
 
 def _app(cid: str) -> str:
-    return cid.split("|", 1)[0]
+    return ClassKey.parse(cid).app
 
 
 def _permset(cid: str) -> str:

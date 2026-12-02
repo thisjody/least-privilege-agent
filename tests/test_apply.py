@@ -425,3 +425,12 @@ def test_an_approved_card_is_held_if_provisioning_turned_on_after_it_was_shown(w
         store.put_app(c, "app1", provisioning=True)          # after the card was decided without the warning
     apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="bob", evidence_hash=h, answer="approved")
     assert all(present(w.eng)[g] for g in ("c1", "c2", "c3"))
+
+
+def test_the_provisioning_check_reads_the_app_from_an_escaped_class_id():
+    """Blind review of 27fd2bd: the apply engine reads the app out of a class id the same way the rest of lpa does,
+    so the provisioning re-check before a removal matches an app id containing |, % or #."""
+    from lpa import apply as apply_mod
+    from lpa.models import ClassKey
+    cid = ClassKey("pay|roll%", "P", "unused").id()
+    assert apply_mod._app(cid) == "pay|roll%"

@@ -139,7 +139,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
     (pending) class replaces its row. An open class keeps the grants already removed under it (so a class part-way
     through its daily cap keeps its record) and is withdrawn only when it has no grants left at all. An answered
     class (any state but pending) is final and left alone, and is not in the result; its grants are never proposed
-    again (a rejection sticks), except that an undone class releases the grants it never changed. Grants that become candidates later form a new batch of the same key, ``<key>#N``."""
+    again for that reason (a rejection sticks; a new reason, such as the account turned off, is decided afresh), except that an undone class releases the grants it never changed. Grants that become candidates later form a new batch of the same key, ``<key>#N``."""
     with eng.connect() as c:
         live = {(p.grant_id, p.reason) for p in rules.candidates(c, today=today)}
         props = [p for p in store.all_proposals(c) if (p.grant_id, p.reason) in live]
@@ -151,7 +151,8 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
             applied[cid].add(gid)
         # an answer is final for its grants; an undo answers only the grants it put back, so a class undone
         # part-way through leaves its untouched grants free to be proposed again (under the template as it is now)
-        answered = {g for cid, st, gids in rows if st != "pending"
+        # an answer holds for its reason only: rejecting "unused" doesn't stop "account off" later
+        answered = {(g, ClassKey.parse(cid).reason) for cid, st, gids in rows if st != "pending"
                     for g in (applied[cid] if st == "undone" else json.loads(gids))}
         open_row = {ClassKey.parse(cid): cid for cid, st in states.items() if st == "pending"}
         batches: dict[ClassKey, int] = defaultdict(int)
@@ -165,7 +166,7 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
         recorded = set(c.execute(select(store.apps.c.id)).scalars())
         pairs = [(g, ClassKey.parse(cid)) for cid, gids in applied.items() if cid not in final for g in gids]
         for p in props:
-            if p.grant_id in grants and p.grant_id not in answered:
+            if p.grant_id in grants and (p.grant_id, p.reason) not in answered:
                 gr = grants[p.grant_id]
                 pairs.append((gr.id, ClassKey(gr.app, gr.permset, p.reason)))
         for gid, key in pairs:
