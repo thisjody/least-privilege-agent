@@ -304,7 +304,7 @@ back and that template switched to asking first.
 - Dev mode (`LPA_DEV_USER`) has no sign-in: anyone who can reach the dashboard on this machine acts as that user.
   It answers only on loopback; it is for trying the demo, never for a real org.
 - An approved card removes each grant as it is now; if a grant's permission set changed in Okta after the card was
-  decided, it is still removed under that approval until the next decide re-groups it.
+  decided, it is still removed under that approval, without the new permission set's approver.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
