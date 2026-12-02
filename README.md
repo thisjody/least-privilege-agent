@@ -125,7 +125,7 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
    - its class cleared its template on the evidence shown; or
    - the named approver said yes to that exact evidence. A card that changed since it was opened is refused.
 
-   Each change has one record, and undo restores exactly.
+   Each change has one record, and undo puts the assignment back as Okta lets a client set it: the same profile and the same user name in the app (so an overridden SAML NameID or SWA username maps to the same account). Not restored: a password set on the assignment (Okta never returns one, so none is kept), and the read-only `externalId`, status and dates, which Okta and the app's provisioning write.
 2. **The agent's calls.** The agent never completes a call the policy didn't allow for the named person. Policy errors, timeouts and a record that can't be written are all a no.
 3. **The record.** The record verifies. A crash anywhere in apply or undo never applies twice and never loses a record.
 

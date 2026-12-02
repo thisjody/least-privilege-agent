@@ -12,8 +12,12 @@
   unknown, ``admin`` (an unknown privilege is treated as the riskiest, so it never goes automatically).
 - ``assignments`` also reads app users held only through a group (via GROUP) and, given a dict, the person behind
   each one from the same pages (``expand=user``), so ``importers/okta_org.py`` loads the org in one request per 500
-  assignments; ``people`` reads a person on their own, for any page entry that came without one. remove unassigns the app user; restore re-assigns it with the exact
-  prior profile. Group grants are never changed here (removing a membership removes every app the group grants):
+  assignments; ``people`` reads a person on their own, for any page entry that came without one. remove unassigns the app user; restore re-assigns it with
+  every field Okta lets a client set on an assignment: ``scope``, ``profile`` and ``credentials.userName`` (the name
+  the app sees: an overridden SAML NameID or SWA username). Never a password: Okta never returns one, so none is
+  kept or sent; an app whose password was set per assignment needs it set again. ``externalId`` (the account's id in
+  the app) is read-only, written by Okta's provisioning or import, and is not restored; nor are the read-only
+  ``status``, ``syncState`` or ``created``. Group grants are never changed here (removing a membership removes every app the group grants):
   ``snapshot`` reports one as not a direct grant, without a request, and remove and restore refuse it.
 - 429: waits until ``X-Rate-Limit-Reset`` and retries (bounded); when ``X-Rate-Limit-Remaining`` reaches 0 it waits
   for the reset instead of spending a 429. 5xx and dropped connections: bounded exponential backoff. Every call
@@ -21,7 +25,7 @@
 - Lost response: a DELETE that committed but whose connection dropped comes back 404 E0000007 on the retry; that
   is reported as our removal, and a first-try 404 as ``already``. A 404 that names the app rather than the app user
   (wrong or deleted app id) is an error, never "absent".
-- Restore re-assigns the app user with its prior profile. Downstream provisioning (an account the app deleted on
+- Restore re-assigns the app user with its prior profile and user name. Downstream provisioning (an account the app deleted on
   unassign) is the app's, and is not restored here. So ``app_provisioning`` reads each app's enabled ``features``
   and reports provisioning on for any feature that pushes changes into the app, an unknown feature, a missing
   field, or an app it can't read; decide routes such apps' classes to a card.
@@ -491,7 +495,11 @@ class OktaAdapter:
             raise
         if b.get("scope", "USER") != "USER":
             return {"present": False, "app_user": None}   # assigned through a group: not a direct grant
-        return {"present": True, "app_user": {"scope": "USER", "profile": b.get("profile") or {}}}
+        au: dict = {"scope": "USER", "profile": b.get("profile") or {}}
+        name = (b.get("credentials") or {}).get("userName") if isinstance(b.get("credentials"), dict) else None
+        if isinstance(name, str):
+            au["credentials"] = {"userName": name}   # never the password: Okta doesn't return it, and we never keep one
+        return {"present": True, "app_user": au}
 
     def exists(self, grant: Grant) -> bool:
         return self.snapshot(grant)["present"]
@@ -515,5 +523,8 @@ class OktaAdapter:
         au = prior.get("app_user") if prior.get("present") else None
         if not au:
             return
-        body = {"id": uid, "scope": "USER", "profile": au.get("profile") or {}}
+        body: dict = {"id": uid, "scope": "USER", "profile": au.get("profile") or {}}
+        name = (au.get("credentials") or {}).get("userName")
+        if isinstance(name, str):   # only the user name; a prior from before credentials were kept has none
+            body["credentials"] = {"userName": name}
         self._request("POST", f"{self._origin}/api/v1/apps/{app}/users", json=body)

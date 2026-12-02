@@ -121,7 +121,8 @@ def test_dropped_delete_response_counts_as_our_removal():
     fake.drop_response("DELETE", "/api/v1/apps/0oa1/users/00u3")
     prior = adapter(fake, clock).remove(g(3))
     assert prior == {"present": True, "app_user": {"scope": "USER",
-                                                   "profile": {"role": "editor", "privilege": "write", "seat": 3}}}
+                                                   "profile": {"role": "editor", "privilege": "write", "seat": 3},
+                                                   "credentials": {"userName": "00u3@example.test"}}}
     assert len(removes(fake)) == 1 and "00u3" not in fake.app_users["0oa1"]
 
 
@@ -156,6 +157,42 @@ def test_dropped_restore_response_restores_once_exactly():
     assert len(adds) == 1
     assert fake.app_users["0oa1"]["00u4"] == {"scope": "USER",
                                               "profile": {"role": "editor", "privilege": "write", "seat": 4}}
+
+
+def test_restore_puts_back_an_overridden_user_name():
+    """An app user whose name in the app (SAML NameID, SWA username) was set by hand, not by the app's template:
+    after remove and restore the person maps to the same account in the app, not the template's."""
+    fake, clock = org()
+    fake.seed_app_user("0oa1", "00u5", {"role": "editor", "privilege": "write"}, user_name="jsmith-legacy")
+    a = adapter(fake, clock)
+    prior = a.remove(g(5))
+    a.restore(g(5), prior)
+    assert fake.creds[("0oa1", "00u5")] == {"userName": "jsmith-legacy"}
+    assert a.snapshot(g(5)) == prior
+
+
+def test_snapshot_never_keeps_a_password_and_restore_never_sends_one():
+    fake, clock = org()
+    fake.seed_app_user("0oa1", "00u5", {"role": "editor"}, user_name="swa-user")
+    fake.creds[("0oa1", "00u5")]["password"] = "not-a-real-secret"          # set earlier by an admin (SWA)
+    a = adapter(fake, clock)
+    prior = a.remove(g(5))
+    assert prior["app_user"]["credentials"] == {"userName": "swa-user"}
+    sent: list = []
+    orig = fake._h_assign
+    fake._h_assign = lambda req, rl, q, body, app: (sent.append(body), orig(req, rl, q, body, app))[1]
+    a.restore(g(5), {**prior, "app_user": {**prior["app_user"],
+                                            "credentials": {"userName": "swa-user", "password": {"value": "x"}}}})
+    assert sent and all("password" not in (b.get("credentials") or {}) for b in sent)
+
+
+def test_restore_of_a_prior_without_credentials_still_works():
+    """A prior written before credentials were kept: restored as before (the app's template names the user)."""
+    fake, clock = org()
+    a = adapter(fake, clock)
+    a.remove(g(3))
+    a.restore(g(3), {"present": True, "app_user": {"scope": "USER", "profile": {"role": "editor"}}})
+    assert fake.creds[("0oa1", "00u3")] == {"userName": "00u3@example.test"}
 
 
 def test_no_response_at_all_is_an_adapter_error():
@@ -542,6 +579,38 @@ def test_live_remove_and_restore_round_trip():
     finally:
         a.restore(gr, prior)
     assert a.snapshot(gr) == prior
+
+
+@pytest.mark.live
+@live
+@pytest.mark.skipif(not (os.environ.get("OKTA_TEST_APP_ID") and os.environ.get("OKTA_TEST_USER_ID")),
+                    reason="needs OKTA_TEST_APP_ID and OKTA_TEST_USER_ID (a direct assignment it may change)")
+def test_live_restore_keeps_an_overridden_user_name():
+    """The test user's name in the test app set by hand (not the template's), then removed and restored: Okta has
+    the same user name afterwards. The assignment is put back as it was found, whatever happens."""
+    a = live_adapter(os.environ["OKTA_TEST_APP_ID"])
+    app, uid = os.environ["OKTA_TEST_APP_ID"], os.environ["OKTA_TEST_USER_ID"]
+    gr = Grant("live", uid, app, "assigned", "read")
+    found = a.snapshot(gr)
+    assert found["present"], "the test user must hold a direct assignment to the test app"
+    custom = f"lpa-test-override-{int(time.time())}@example.com"
+    try:
+        a._request("POST", f"{a._origin}/api/v1/apps/{app}/users/{uid}",
+                   json={"credentials": {"userName": custom}})
+        prior = a.snapshot(gr)
+        print("live user name before:", found["app_user"].get("credentials"), "set:", prior["app_user"].get("credentials"))
+        assert prior["app_user"]["credentials"] == {"userName": custom}
+        assert a.remove(gr) == prior and not a.exists(gr)
+        a.restore(gr, prior)
+        after = a.snapshot(gr)
+        print("live user name after restore:", after["app_user"].get("credentials"))
+        assert after == prior
+    finally:
+        if not a.exists(gr):
+            a.restore(gr, found)
+        a._request("POST", f"{a._origin}/api/v1/apps/{app}/users/{uid}",
+                   json={k: v for k, v in found["app_user"].items() if k in ("credentials", "profile")})
+    assert a.snapshot(gr) == found
 
 
 @pytest.mark.live
