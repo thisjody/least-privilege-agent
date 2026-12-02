@@ -83,6 +83,11 @@ scripted in the repo; this list is their record.
   (before the fix) turned the copied-cookie test red.
 - **The undo message.** A removal the undo stopped before it was made reported as still removed; an older held
   record (with the removal since landed and the org not answering) reported as restored.
+- **The org a command changes, and class keys** (fix round c2). On `35d2d83` the new tests were red as written:
+  `auto`, `reconcile`, `serve`, `decide` and `policy-init` ran on the fake org over a database imported from Okta,
+  and a role with `|` or `#` crashed the second `decide`. Faults then put back one at a time, each turning its tests
+  red: `--org fake` accepted on Okta data; no refusal with `OKTA_ORG_URL` set; no refusal with Okta data and no
+  `--org`; old-encoding ids not read; `%` not escaped (caught once the property test draws escape-shaped text whole).
 
 ## Live runs
 

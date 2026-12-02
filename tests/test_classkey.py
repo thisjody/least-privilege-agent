@@ -13,7 +13,9 @@ TODAY = date(2025, 12, 31)
 OLD = date(2020, 1, 1)
 
 # Weighted toward the characters the id format uses, so the separators and the escape are always well exercised.
-text = st.text(alphabet=st.one_of(st.sampled_from("|#%7C23"), st.characters()), max_size=20)
+# Escape-shaped runs ("%7C" as literal text) are drawn whole, so a key that only round-trips by luck is caught.
+text = st.lists(st.one_of(st.sampled_from(["|", "#", "%", "%7C", "%23", "%25", "#12"]), st.characters()),
+                max_size=12).map("".join)
 
 
 @settings(max_examples=500, deadline=None)
@@ -29,6 +31,11 @@ def test_any_key_round_trips(app, permset, reason, batch):
 def test_different_keys_have_different_ids(a, b, c, d):
     if (a, b) != (c, d):
         assert ClassKey(a, b, "unused").id() != ClassKey(c, d, "unused").id()
+
+
+def test_escape_shaped_roles_round_trip():
+    for role in ("%7C", "50%23", "%25", "a%7Cb|c#2"):
+        assert ClassKey.parse(ClassKey("0oa1", role, "unused").id()).permset == role
 
 
 def test_a_plain_key_keeps_the_id_it_always_had():
