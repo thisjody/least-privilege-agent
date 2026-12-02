@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `992b87d` (the fifth round merged, the scan's F5 fix and the review of the fix diff): **389 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `967c25b` (the fifth round merged, the scan's F5 fix and two reviews of the fix diffs): **391 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (391 before the Arcade path came out: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -198,12 +198,16 @@ back and that template switched to asking first.
   given back, undo after a rejected re-route, the replay counting our own removals).
 - **Blind review of the fix diff** (`35d2d83..8a6153d`): two defects in the dashboard, both reproduced and fixed in
   `992b87d` with tests red on the old code: the form cap refused any card answered with "Show all" past about
-  2,300 accounts (the cap is now 16 MiB and the field limit sized to it; 5,000 accounts tested), and a slow upload
+  2,300 accounts (the cap is now 16 MiB and the field limit sized to it; a 5,000-account answer posted to a card is accepted), and a slow upload
   held the change lock (a change's form is now read before it queues). It found no path to an automatic removal
   without that app's history beyond the archive limit already listed.
+- **Blind review of that fix** (`8a6153d..a73d66a`): the fix held (a lying or chunked length is refused by the
+  server or the app; the lock still covers the Okta and card checks). Three lows, fixed in `967c25b` with tests red
+  first: a session never signed in could make a change route or sign-out read a 16 MiB form (a change now checks the
+  sign-in first, and sign-out reads at most 4 KiB); and the large-answer test now posts a real card answer.
 - **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `35d2d83`; verified, 44 of 44
   researchers returned): 5 findings, all low. A role with `|` or `#` crashing decide (the same as the blind review's,
-  fixed); a form POST read in full before any check (fixed in `98f3f77`: no token, no read; over 16 MiB, refused, `992b87d`);
+  fixed); a form POST read in full before any check (fixed in `98f3f77`: no token or no sign-in, no read; sign-out over 4 KiB and a change over 16 MiB refused unread, `967c25b`);
   three limits below (dev mode on this machine, a permission set changed after approval, the OpenFGA port).
 - **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `7fa28b0`): 7 findings confirmed by
   its verifiers (0 critical, 0 high, 1 medium, 6 low), all fixed in `58f5873`:
@@ -314,6 +318,9 @@ back and that template switched to asking first.
   then treats it as set by hand (so a later template or email change no longer reaches it) wasn't checked live.
 - The agent's gate takes its org from `LPA_ORG` (or `OKTA_ORG_URL`) without checking what the database holds, so
   `propose` doesn't refuse the fake org on a database of Okta grants the way the other commands do.
+- A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on lid);
+  several at once cost that many times over. Nothing limits concurrent requests; put a proxy limit in front if that
+  matters.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
