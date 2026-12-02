@@ -99,7 +99,8 @@ on Postgres only opening and upgrading a store and importing sign-ins are tested
   - **Unused is measured on that app's own history, up to where it ends.** A grant is unused only if its app's
     sign-ins were read in full for the whole 90 days before the last day read, with no hole, and that last day is no
     more than 2 days before yesterday (the collector's normal lag). Otherwise nothing is proposed as unused for that
-    app, and any other class on it is a card that says why. So an app nobody read yet, or a collector that stopped,
+    app. Any other class on it (account off, contractor ended) is a card: one that says the history stops, or, when
+    the history is shorter than a window plus 30 days, one with no past cases to check against. So an app nobody read yet, or a collector that stopped,
     never looks like nobody using the app.
   - **Through a group:** loaded, marked "by group", with no group named (Okta's assignment doesn't say which), and
     never proposed: unassigning the person wouldn't remove access the group gives. Take the person out of the group

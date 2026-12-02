@@ -35,6 +35,13 @@ it passed (192 s, one run, on `3967339`; `5c73856` changes only its comment), an
 full-suite runs in a row (318 passed, 6 skipped each). The 15 earlier clean runs predate the fix. The reproduction
 needed no change to the apply code.
 
+**Postgres** (fifth round). `tests/test_store_postgres.py` runs against a real server when one is at hand
+(`LPA_TEST_PG_URL`, or `LPA_PG_BIN` naming a directory with `initdb` and `pg_ctl`); otherwise it skips, except the
+check of the emitted `ALTER`, which needs no server. Run live on Postgres 16.16 (conda-forge build, a throwaway
+cluster on a Unix socket): an older store without `classes.provisioning` opens and upgrades (on `35d2d83` it fails
+with `DatatypeMismatch ... DEFAULT 0`), and a sign-in import plus `candidates` work end to end. The rest of the
+suite runs on SQLite only.
+
 ## Fakes that are shown to fail
 
 A fake only proves something if the test using it fails when the code is wrong. For each check below, the fault was
@@ -222,6 +229,10 @@ back and that template switched to asking first.
   is off (Okta has no contract end date); a service or break-glass account is recognised only by its `userType`.
 - Usage is sign-ins: access used without a sign-in Okta sees (API tokens, long sessions) looks unused. The replay
   measures how often that mattered in the past; it can't see what the logs never held.
+- History may end up to 2 days before yesterday and still count as reaching today (the collector's lag), so a
+  sign-in in those unread days is not seen until the next collect; `lpa auto` decides again first, on what is read.
+- An archive day counts as read in full if the files hold any event for it, for every app in `OKTA_APPS`. An export
+  filtered to some apps or event types, or a day cut short at the archive's first or last day, is taken as complete.
 - The OAuth person check needs Okta user ids or `okta.users.read`.
 
 **Limits by design**
@@ -243,6 +254,7 @@ back and that template switched to asking first.
 - Anchors are only as independent as their bucket; in a deployment it should belong to whoever checks the record.
 
 **Not yet run**
+- Postgres beyond opening, upgrading and importing sign-ins: decide, apply and the dashboard run on SQLite only.
 - A large real org: import cost is measured on the fake only (see Import cost above); the live test org is 6 people,
   3 apps, one group.
 - Live on the org: a group approver through the ID token's `groups` claim, an approval that removes access through

@@ -19,7 +19,8 @@ JSON LogEvent that ``GET /api/v1/logs`` returns.
   Proposals and the replay use only an app's unbroken run of covered days that reaches today (``rules.history``).
 - **Gaps:** both commands report, per watched app (``apps``), the first and last covered day, ``tail_gap_days``
   (covered days missing between the last one and yesterday: a stopped collector shows here) and ``complete_from``
-  (where the run that counts starts; null when nothing is proposed for the app). They also report
+  (where the unbroken run that reaches today starts; null when there is none, and then nothing is proposed as unused
+  for the app; a run shorter than the window gives no unused proposal either). They also report
   ``longest_gap_days``: the longest run of days inside the stored history (every source, every app) with no usage
   row at all.
 
@@ -27,9 +28,10 @@ JSON LogEvent that ``GET /api/v1/logs`` returns.
 with none, such as one just added to ``OKTA_APPS``, or a first run: the whole days of the 90 Okta keeps) up to
 00:00 UTC today, through ``OktaAdapter.usage``, so only whole days are written, and records that span as covered
 for every watched app. It maps the same way; which
-events count is the adapter's ``usage`` rule. The rows and the receipt that holds the new cursor commit in one
-transaction, so a run killed midway leaves the old cursor and the next run reads that span again; re-reading is
-free because rows are idempotent. Each run re-reads the day before the cursor, for events Okta indexes late.
+events count is the adapter's ``usage`` rule. The rows, the coverage and the receipt commit in one transaction, so a
+run killed midway leaves the coverage where it was and the next run reads that span again; re-reading is free
+because rows are idempotent. Where a run starts comes from ``store.coverage``; the receipt's ``until`` (``cursor``)
+is a record only. Each run re-reads the day before, for events Okta indexes late.
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ SSO = "user.authentication.sso"
 IMPORT_SUBJECT = "okta-syslog:import"
 COLLECT_SUBJECT = "okta-syslog:collect"
 LIVE_DAYS = 90                      # what Okta's System Log keeps
-OVERLAP = timedelta(days=1)         # re-read before the cursor: Okta can index an event after its published time
+OVERLAP = timedelta(days=1)         # re-read the last covered day: Okta can index an event after its published time
 _OKTA_ID = re.compile(r"^[A-Za-z0-9]{1,64}$")   # the adapter's id rule
 _SUFFIXES = (".json", ".jsonl", ".ndjson", ".json.gz", ".jsonl.gz", ".ndjson.gz")
 
@@ -252,7 +254,8 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
 
 
 def cursor(c: Connection) -> datetime | None:
-    """Where the last committed collect run read up to, or None before the first run."""
+    """Where the last committed collect run read up to, or None before the first run (a record: ``collect`` starts
+    from ``store.coverage``)."""
     doc = c.execute(select(store.receipts.c.doc).where(store.receipts.c.kind == "import",
                                                        store.receipts.c.subject == COLLECT_SUBJECT)
                     .order_by(store.receipts.c.seq.desc()).limit(1)).scalar()
@@ -260,7 +263,8 @@ def cursor(c: Connection) -> datetime | None:
 
 
 def collect(eng: Engine, chain: Chain, adapter: Any, *, now: datetime | None = None) -> dict[str, Any]:
-    """Read the live System Log since the cursor through ``adapter.usage`` and write the rows, then the cursor."""
+    """Read the live System Log from where the watched app furthest behind was last covered, through
+    ``adapter.usage``; write the rows, the coverage for every watched app, and the receipt."""
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must carry a timezone")
