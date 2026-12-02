@@ -222,7 +222,7 @@ back and that template switched to asking first.
 
 **Limits by design**
 - One process changes access at a time, on SQLite. An undo or a template switched off in the same moment as an
-  automatic removal can let that one removal through; it is on the record, and `lpa reconcile` (run it on a schedule)
+  automatic removal can let that one removal through; it is on the record, and `lpa reconcile --org okta` (run it on a schedule)
   puts it back. The daily cap holds for one `lpa auto` at a time.
 - A removal already on its way when its person signs in again still finishes; the next decide stops the rest.
 - An import running while a change is applied can mark that grant present again until the next import.
