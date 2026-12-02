@@ -41,4 +41,5 @@ def test_only_direct_grants_are_proposed(tmp_path):
         store.put_grants(c, [Grant("d", "u1", "app", "rep", "read", granted_on=date(2020, 1, 1)),
                              Grant("g", "u1", "app", "rep", "read", via="GROUP", group="grp",
                                    granted_on=date(2020, 1, 1))])
+        store.put_coverage(c, ["app"], store.days_between(date(2026, 1, 1), date(2026, 11, 25)))
         assert [p.grant_id for p in rules.candidates(c, today=date(2026, 11, 26))] == ["d"]

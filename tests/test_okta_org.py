@@ -136,6 +136,8 @@ def test_usage_from_the_log_joins_and_the_rules_see_each_reason(eng, chain):
     a = adapter(fake, clock)
     import_org(eng, chain, a)
     okta_syslog.collect(eng, chain, a, now=NOW)
+    with store.tx(eng) as c:     # the live log's 89 days are short of the window: the archive's days, read in full
+        store.put_coverage(c, [A1, A2], store.days_between(date(2026, 5, 1), date(2026, 8, 31)))
     with eng.connect() as c:
         got = {p.grant_id: p.reason for p in rules.candidates(c, today=TODAY)}
     assert got == {

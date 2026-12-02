@@ -165,3 +165,17 @@ def test_a_hole_in_an_apps_history_restarts_what_is_known(eng, chain, tmp_path):
     with eng.connect() as c:
         assert rules.history(c, APP, TODAY) == (ago(89), ago(1))
         assert rules.candidates(c, today=TODAY) == []
+
+
+def test_an_auto_class_decided_before_the_collector_stopped_is_withdrawn_when_it_stops(eng, chain, tmp_path):
+    """The review's ``lpa auto`` 95 days later: auto re-decides first, and with no history since, the class that
+    went automatically yesterday is withdrawn rather than applied."""
+    holders(eng, APP)
+    import_files(eng, chain, archive(tmp_path / "a.jsonl", [sso("00u99", ago(d)) for d in range(365, 0, -1)]),
+                 apps=[APP], today=TODAY)
+    key = f"{APP}|editor|unused"
+    assert decided(eng, chain)[key].route == "auto"
+    later = TODAY + timedelta(days=95)
+    assert key not in decided(eng, chain, later)
+    with eng.connect() as c:
+        assert c.execute(store.classes.select().where(store.classes.c.id == key)).first() is None

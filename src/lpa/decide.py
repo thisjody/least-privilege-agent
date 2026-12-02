@@ -34,15 +34,16 @@ def severity(grant: Grant, user_kind: str = "employee") -> Severity:
 
 
 def replay(c: Connection, key: ClassKey, *, today: date, window_days: int = 90, horizon_days: int = 30) -> Replay:
-    """Apply the class's rule at every monthly cut date the history allows (a full window before it, a full horizon
-    after it, before today and before the history ends). n counts the grants it would have cut; k those whose user used the app within
-    ``horizon_days`` after the cut. The population is the users the rule looks at today (active users for
-    ``unused``, off accounts for the other reasons): an account's past on/off state isn't recorded."""
-    lo, hi = store.history_span(c)
-    days_seen = rules.history_days(c, today)
-    if lo is None or hi is None:
+    """Apply the class's rule at every monthly cut date this app's history allows: a full window before it and a
+    full horizon after it, all inside the app's unbroken run of fully read days (``rules.history``). n counts the
+    grants it would have cut; k those whose user used the app within ``horizon_days`` after the cut. The population
+    is the users the rule looks at today (active users for ``unused``, off accounts for the other reasons): an
+    account's past on/off state isn't recorded. An app with no run reaching today has no past cases."""
+    h = rules.history(c, key.app, today)
+    if isinstance(h, str):
         return Replay(0, 0, 0)
-    end = min(today, hi + timedelta(days=1))   # past the last recorded day, silence is not evidence of non-use
+    lo, end = h[0], h[1] + timedelta(days=1)   # outside the run, silence is not evidence of non-use
+    days_seen = (end - lo).days
     g, u = store.grants, store.users
     rows = c.execute(select(g.c.user, g.c.granted_on, u.c.kind, u.c.active).join(u, u.c.id == g.c.user)
                      .where(g.c.app == key.app, g.c.permset == key.permset, g.c.via == "DIRECT")).all()
@@ -88,9 +89,11 @@ MIN_N = 10
 PROVISIONING_WARNING = "Removing this may delete the account in the app; undo can't restore its data."
 
 
-def route(t: Template | None, sev: Severity, r: Replay, *, provisioning: bool = False) -> tuple[str, str]:
-    """auto iff the app does not push deprovisioning, the template exists, allows auto, severity is within its
-    ceiling and not HIGH, the replay's break rate is within its threshold, and there are at least MIN_N past cases.
+def route(t: Template | None, sev: Severity, r: Replay, *, provisioning: bool = False,
+          history: str | None = None) -> tuple[str, str]:
+    """auto iff the app does not push deprovisioning, its sign-in history reaches today (``history`` is None; else it
+    is ``rules.history``'s reason), the template exists, allows auto, severity is within its ceiling and not HIGH,
+    the replay's break rate is within its threshold, and there are at least MIN_N past cases.
     Returns (route, one plain sentence why)."""
     line = f"{r.k} of {r.n} past cases would have broken"
     if t is None:
@@ -100,6 +103,8 @@ def route(t: Template | None, sev: Severity, r: Replay, *, provisioning: bool = 
     if provisioning:
         return "card", f"{who} removing access to this app may delete the account in it, so it never goes " \
                        f"automatically. {line}."
+    if history is not None:
+        return "card", f"{who} this app's sign-in history {history}, so it never goes automatically. {line}."
     if not t.auto:
         return "card", f"{who} the template does not allow automatic removal. {line}."
     if sev == "HIGH":
@@ -175,7 +180,9 @@ def decide(eng: Engine, chain: Chain, *, today: date) -> list[DecidedClass]:
             r = replay(c, key, today=today)
             # an Okta grant (okta:<app>:<user>) whose app was never read (store_apps) is unknown, so on
             prov = key.app in pushes or (key.app not in recorded and any(i.startswith("okta:") for i in ids))
-            rt, why = route(store.get_template(c, key.permset), sev, r, provisioning=prov)
+            h = rules.history(c, key.app, today)
+            rt, why = route(store.get_template(c, key.permset), sev, r, provisioning=prov,
+                            history=h if isinstance(h, str) else None)
             out.append(DecidedClass(key, sev, ids, r, rt, why, cid, prov))  # type: ignore[arg-type]
     for d in out:
         _write(eng, chain, d)

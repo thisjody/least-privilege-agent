@@ -45,6 +45,13 @@ usage = Table("usage", meta,
               Column("day", Date, nullable=False),
               UniqueConstraint("user", "app", "day", name="usage_once"))
 
+# One row per (app, day) whose sign-ins were read in full: the collector's window for each app it watched, the days an
+# archive holds events for, a seed's span. A day without a row is unknown, never "nobody used it" (rules.history).
+coverage = Table("coverage", meta,
+                 Column("app", String, nullable=False),
+                 Column("day", Date, nullable=False),
+                 UniqueConstraint("app", "day", name="coverage_once"))
+
 templates = Table("templates", meta,
                   Column("permset", String, primary_key=True),
                   Column("approver", String, nullable=False),
@@ -149,7 +156,6 @@ def _add_new_columns(eng: Engine) -> None:
     """create_all makes missing tables, not missing columns. A database made before a nullable or defaulted column
     was added gets it here, so an older lpa.db keeps working. Never drops or changes a column."""
     from sqlalchemy import inspect
-    from sqlalchemy.schema import CreateColumn
     have = inspect(eng)
     with eng.begin() as c:
         for t in meta.sorted_tables:
@@ -158,10 +164,20 @@ def _add_new_columns(eng: Engine) -> None:
                 if col.name not in cols:
                     if not col.nullable and col.default is None:
                         raise RuntimeError(f"{t.name}.{col.name} is new and required; this database needs a rebuild")
-                    ddl = CreateColumn(col).compile(dialect=eng.dialect)
-                    dflt = f" DEFAULT {int(col.default.arg)}" if col.default is not None and \
-                        isinstance(col.default.arg, (bool, int)) else ""
-                    c.exec_driver_sql(f"ALTER TABLE {t.name} ADD COLUMN {ddl}{dflt}")
+                    c.exec_driver_sql(_add_column_sql(t, col, eng.dialect))
+
+
+def _add_column_sql(t: Table, col: Column, dialect: Any) -> str:
+    """The ALTER for one new column. Its default is rendered as a literal of the column's own type, so a boolean
+    gets ``DEFAULT false`` on Postgres (which refuses an integer default there) and ``DEFAULT 0`` on SQLite."""
+    from sqlalchemy import literal
+    from sqlalchemy.schema import CreateColumn
+    ddl = CreateColumn(col).compile(dialect=dialect)
+    dflt = ""
+    if col.server_default is None and col.default is not None and col.default.is_scalar:
+        lit = literal(col.default.arg, type_=col.type).compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+        dflt = f" DEFAULT {lit}"
+    return f"ALTER TABLE {t.name} ADD COLUMN {ddl}{dflt}"
 
 
 @contextmanager
@@ -192,6 +208,38 @@ def put_usage(c: Connection, rows: Iterable[tuple[str, str, date]]) -> None:
     rows = [dict(user=u, app=a, day=d) for u, a, d in rows]
     if rows:
         c.execute(insert(usage), rows)
+
+
+def insert_new(c: Connection, table: Table, rows: list[dict[str, Any]], keys: list[str]) -> None:
+    """Insert the rows whose ``keys`` aren't there yet (SQLite and Postgres)."""
+    if not rows:
+        return
+    if c.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as ins
+    elif c.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as ins
+    else:
+        raise RuntimeError(f"supports SQLite and Postgres, not {c.dialect.name}")
+    stmt = ins(table).on_conflict_do_nothing(index_elements=keys)
+    for i in range(0, len(rows), 5000):
+        c.execute(stmt, rows[i:i + 5000])
+
+
+def put_coverage(c: Connection, apps: Iterable[str], days: Iterable[date]) -> None:
+    """Record that every listed app's sign-ins were read in full on every listed day (idempotent)."""
+    days = sorted(set(days))
+    insert_new(c, coverage, [dict(app=a, day=d) for a in sorted(set(apps)) for d in days], ["app", "day"])
+
+
+def days_between(first: date, last: date) -> list[date]:
+    """first .. last, both included."""
+    return [date.fromordinal(n) for n in range(first.toordinal(), last.toordinal() + 1)]
+
+
+def covered_days(c: Connection, app: str, before: date) -> list[date]:
+    """The days before ``before`` whose sign-ins for ``app`` were read in full, oldest first."""
+    q = select(coverage.c.day).where(coverage.c.app == app, coverage.c.day < before).order_by(coverage.c.day)
+    return [d if isinstance(d, date) else date.fromisoformat(str(d)) for d in c.execute(q).scalars()]
 
 
 def put_app(c: Connection, app: str, *, provisioning: bool) -> None:

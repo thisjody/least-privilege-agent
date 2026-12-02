@@ -142,6 +142,8 @@ def import_into(eng: Engine, raw_dir: str | Path) -> dict[str, Any]:
         store.put_users(c, users)
         store.put_grants(c, grants)
         store.put_usage(c, sorted(used))
+        # CloudTrail logs every call: a day the chunks hold records for was read in full, for every service seen
+        store.put_coverage(c, {g.app for g in grants}, {d for _, _, d in used})
     return {"files": len(files), "records": total, "kept": total - sum(skipped.values()),
             "skipped": sum(skipped.values()), "skipped_by_reason": dict(sorted(skipped.items())),
             "users": len(users), "grants": len(grants), "usage_days": len(used)}

@@ -62,6 +62,10 @@ scripted in the repo; this list is their record.
 - **Sign-in history.** Failed sign-ins counted; no dedupe; cursor ignored; cursor committed before the rows; archive
   older than 90 days dropped; app id taken from any target type; byte-order mark kept; gap measured over one import;
   today's partial day written; one-hour overlap; no line-by-line fallback.
+- **Per-app history** (fifth round, `tests/test_history_coverage.py`, written first and seen red on `35d2d83`): an app
+  never read judged on another app's year (all 20 proposed); a new app on a collector that already had a cursor (not
+  backfilled, all 20 looked unused); a collector stopped 95 days ago (all 20 daily users proposed); unused measured
+  against today rather than the history's end; a hole in an app's history not restarting the run.
 - **Apply.** A removal still in flight finished after its authority was gone (the property test and two unit tests
   go red); the drift guard read from the class's current route; provisioning not re-read at apply time; an undo
   settling every grant of its class; a template written without its record.

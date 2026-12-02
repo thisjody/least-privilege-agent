@@ -26,6 +26,7 @@ def world(eng, *, provisioning: bool | None):
         store.put_users(c, [User(f"u{i}", "employee", "eng") for i in range(12)] + [User("busy", "employee", "eng")])
         store.put_grants(c, [Grant(f"g{i}", f"u{i}", "Z", "P", "read", granted_on=OLD) for i in range(12)])
         store.put_usage(c, [("busy", "Z", TODAY - timedelta(days=200)), ("busy", "Z", TODAY - timedelta(days=1))])
+        store.put_coverage(c, ["Z"], store.days_between(TODAY - timedelta(days=200), TODAY - timedelta(days=1)))
         store.put_template(c, Template("P", "pat", auto=True, threshold=0.5, ceiling="MED"))
         if provisioning is not None:
             store.put_app(c, "Z", provisioning=provisioning)
@@ -109,6 +110,7 @@ def test_an_okta_app_with_no_provisioning_record_is_on(eng):
         store.put_users(c, [User(f"u{i}", "employee", "eng") for i in range(12)] + [User("busy", "employee", "eng")])
         store.put_grants(c, [Grant(f"okta:0oaZ:u{i}", f"u{i}", "0oaZ", "P", "read", granted_on=OLD) for i in range(12)])
         store.put_usage(c, [("busy", "0oaZ", TODAY - timedelta(days=200)), ("busy", "0oaZ", TODAY - timedelta(days=1))])
+        store.put_coverage(c, ["0oaZ"], store.days_between(TODAY - timedelta(days=200), TODAY - timedelta(days=1)))
         store.put_template(c, Template("P", "pat", auto=True, threshold=0.5, ceiling="MED"))
         for p in rules.candidates(c, today=TODAY):
             store.put_proposal(c, p, None)

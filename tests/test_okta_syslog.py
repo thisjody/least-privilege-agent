@@ -263,13 +263,16 @@ def routed(eng):
 def test_the_archive_is_what_gives_the_replay_past_cases(tmp_path):
     fake, a = fake_org()
     add_sso(fake, "00u99", ago(10))                    # live: someone else's recent sign-in
-    export = jsonl(tmp_path / "archive.jsonl", [sso(f"00u{i}", ago(340)) for i in range(12)])
+    # the archive holds the org's every day (here, someone's sign-ins to another app) and the 12 sign-ins 340 days ago
+    export = jsonl(tmp_path / "archive.jsonl", [sso(f"00u{i}", ago(340)) for i in range(12)]
+                   + [sso("00u99", ago(d), app=OTHER) for d in range(365, 0, -1)])
 
     live_only = store.connect(f"sqlite:///{tmp_path}/live.db")
     class_world(live_only)
     collect(live_only, Chain(live_only, Signer.generate()), a, now=NOW)
-    r, (route, _) = routed(live_only)
-    assert r.n == 0 and route == "card"                # 90 days can't hold a 90-day window plus a 30-day horizon
+    with live_only.connect() as c:                     # 89 whole days: short of the 90-day window, so nothing yet
+        assert rules.candidates(c, today=TODAY, app=APP) == []
+        assert decide.replay(c, ClassKey(APP, "editor", "unused"), today=TODAY).n == 0
 
     with_year = store.connect(f"sqlite:///{tmp_path}/year.db")
     class_world(with_year)
@@ -277,7 +280,7 @@ def test_the_archive_is_what_gives_the_replay_past_cases(tmp_path):
     import_files(with_year, ch, export, apps=[APP], today=TODAY)
     collect(with_year, ch, a, now=NOW)
     r, (route, why) = routed(with_year)
-    assert r.n >= decide.MIN_N and r.k == 0 and r.days_seen == 340
+    assert r.n >= decide.MIN_N and r.k == 0 and r.days_seen == 365
     assert route == "auto", why
 
 

@@ -71,7 +71,8 @@ A signature proves who wrote the record, not that the key holder didn't rewrite 
 | `importers/cloudtrail.py` | Loads a real org's activity from CloudTrail logs, as a second source beside the synthetic one. |
 
 Storage is SQLite by default (created readable by its owner only); set `LPA_DB` to a Postgres URL for Postgres
-(`uv sync --extra web --extra postgres`: `uv sync` installs exactly the extras you name).
+(`uv sync --extra web --extra postgres`: `uv sync` installs exactly the extras you name). The suite runs on SQLite;
+on Postgres only opening and upgrading a store and importing sign-ins are tested (see VERIFICATION.md).
 
 ## Against a real Okta org
 
@@ -95,6 +96,11 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   - **No contract end date.** Okta has none, so a contractor counts as ended only once their account is off. A
     contractor whose end date passed but whose account is still on is proposed only if unused.
   - **When each assignment was made**: an assignment younger than 90 days is never called unused.
+  - **Unused is measured on that app's own history, up to where it ends.** A grant is unused only if its app's
+    sign-ins were read in full for the whole 90 days before the last day read, with no hole, and that last day is no
+    more than 2 days before yesterday (the collector's normal lag). Otherwise nothing is proposed as unused for that
+    app, and any other class on it is a card that says why. So an app nobody read yet, or a collector that stopped,
+    never looks like nobody using the app.
   - **Through a group:** loaded, marked "by group", with no group named (Okta's assignment doesn't say which), and
     never proposed: unassigning the person wouldn't remove access the group gives. Take the person out of the group
     in Okta instead.
@@ -113,8 +119,8 @@ Storage is SQLite by default (created readable by its owner only); set `LPA_DB` 
   one process and a restart signs everyone out.
 - **Approvers:** a template's approver is one person's Okta login, or `group:<name>` for anyone in that Okta group. Before each change the person's groups are read from Okta itself; which cards show an answer form comes from the ID token's `groups` claim, so give the dashboard's Okta app a groups claim filter that includes the approver groups.
 - **History from Okta.** The replay needs a year of sign-ins, and Okta's System Log keeps about 90 days. The year comes from your own archive: Okta log streaming or a SIEM export (S3, Splunk, Datadog) stores each System Log event as the same JSON the API returns.
-  - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, the first and last day, and the longest gap. A day with no sign-ins reads as a day nobody used the app, so check the gap before you trust a replay. Re-importing the same or overlapping files changes nothing.
-  - `lpa collect-okta-log` reads the live System Log since its last run (the first run reads the 90 days Okta keeps), so history keeps growing. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
+  - `lpa import-okta-log <file or dir>` loads those exports (JSON lines or a JSON array, optionally `.gz`). It keeps successful sign-ins to the apps in `OKTA_APPS` and reports what it read, kept and skipped, and the longest gap. It records, for each app in `OKTA_APPS`, every day the files hold any event for as read in full (an org logs every day, so a day with no event at all was not exported). Both commands report each app's first and last day read, `tail_gap_days` (days missing between the last one and yesterday) and `complete_from` (where the unbroken run that proposals and the replay use starts; null if there is none). Re-importing the same or overlapping files changes nothing.
+  - `lpa collect-okta-log` reads the live System Log from where the app furthest behind was last read (an app new to `OKTA_APPS`, or a first run: the 90 days Okta keeps), so history keeps growing and a new app gets the 90 days. If it stops for longer than Okta keeps, the hole stays until you import the archive for those days. Run it daily, for example from cron: `15 2 * * * cd /srv/lpa && . ./okta.env && lpa collect-okta-log >> collect.log 2>&1`. Running it twice, or after a run was killed, is safe.
 - **The person's side:** set `LPA_ORG=okta` (with the same Okta settings) and the gate asks Okta, on every call, whether the person is assigned to the app (directly or through a group); people are named by Okta user id or login, and apps by Okta app id. `LPA_ORG=fake` asks the local fake org; it is the default only when `OKTA_ORG_URL` is not set.
 - **OpenFGA:** `scripts/live_openfga.sh` runs the pinned OpenFGA release on 127.0.0.1:8080 with a preshared key (kept in a file only its owner can read), loads the model and the tuples from `lpa policy-init`, and prints the `OPENFGA_*` exports for the `lpa` commands, including `OPENFGA_API_TOKEN_FILE`.
 - **The agent:** `uv sync --extra agent`, then `lpa propose --agent`, with a Claude credential set (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, read by the Claude Agent SDK; the model is `LPA_MODEL`, default `claude-sonnet-5-5`). The tools run in the same process, and every call the model makes is checked and recorded by `gate_call` before it runs; a refusal comes back to the model as an error.

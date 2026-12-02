@@ -41,7 +41,8 @@ def build(eng):
                              Grant("ge", "a", "X", "Q", "write", granted_on=OLD),
                              Grant("gs", "s", "Y", "R", "write", granted_on=OLD)])
         store.put_usage(c, [("b", "X", ago(200)), ("b", "X", ago(75)), ("c", "X", ago(10)), ("e", "X", ago(60)), ("h", "X", ago(50)),
-                            ("s", "Y", ago(5)), ("s", "Y", ago(1))])   # the history runs to yesterday
+                            ("s", "Y", ago(5)), ("s", "Y", ago(1))])
+        store.put_coverage(c, ["X", "Y"], store.days_between(ago(200), ago(1)))   # read in full, to yesterday
         store.put_template(c, Template("P", "pat", auto=True, threshold=0.02, ceiling="MED"))
 
 
@@ -75,7 +76,7 @@ def test_candidates(eng):
     assert set(got) == {"ga", "gf", "gd", "gh", "ge"}
     assert got["gd"].reason == "inactive_user" and got["ga"].reason == "unused"
     assert got["gh"].evidence == {"last_used": ago(50).isoformat(), "window_days": 90, "days_seen": 200,
-                                  "user_kind": "employee"}
+                                  "history_through": ago(1).isoformat(), "user_kind": "employee"}
     assert got["ga"].evidence["last_used"] is None
     with eng.connect() as c:
         assert [p.grant_id for p in rules.candidates(c, today=TODAY, permset="Q")] == ["ge"]
@@ -256,13 +257,14 @@ def test_template_change_on_same_evidence_redecides(eng):
 
 
 def test_replay_stops_where_the_history_ends(eng):
-    build(eng)                                   # the last recorded day is the day before TODAY
-    later = TODAY + timedelta(days=200)
+    build(eng)                                   # the last day read in full is the day before TODAY
     with eng.connect() as c:
-        # cuts 40, 70 and 100 days before TODAY are the only ones with a full horizon inside the data:
-        # a n3 k0; b n1 k1 (cut at 100, used at 75); c n3 k0 (its use 10 days before is outside the horizon of the
-        # cut at 40); f n1 (too young until the cut at 40); e n2 k1 (used 60 days before, broken at the cut at 70)
-        assert decide.replay(c, ClassKey("X", "P", "unused"), today=later) == Replay(2, 10, 400)
+        # two days later (within the collector's lag) the cuts fall 28, 58 and 88 days before TODAY; the one at 28
+        # has no full horizon inside the history, so only 58 and 88 count: a n2 k0; b n1 k1 (cut at 88, used at
+        # 75); c n2 k0; f too young for both; e n1 k1 (cut at 88, used at 60)
+        assert decide.replay(c, ClassKey("X", "P", "unused"), today=TODAY + timedelta(days=2)) == Replay(2, 6, 200)
+        # three days later the history no longer reaches today: no past cases at all
+        assert decide.replay(c, ClassKey("X", "P", "unused"), today=TODAY + timedelta(days=3)) == Replay(0, 0, 0)
 
 
 def test_partly_applied_class_drops_grants_that_are_used_again(eng):

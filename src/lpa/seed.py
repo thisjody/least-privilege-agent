@@ -151,6 +151,8 @@ def seed(eng: Engine, *, seed: int = 7, today: date, n_grants: int = 12000, days
         store.put_users(c, users)
         store.put_grants(c, grants)
         store.put_usage(c, sorted(used))
+        if days > 0:   # the seed's history is complete for every app over the days it covers
+            store.put_coverage(c, {g.app for g in grants}, store.days_between(day(days), day(1)))
         for t in tpls:
             store.put_template(c, t)
         for app in sorted({g.app for g in grants}):   # salesforce pushes deprovisioning: always a card

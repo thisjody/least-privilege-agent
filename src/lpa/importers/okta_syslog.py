@@ -13,13 +13,20 @@ JSON LogEvent that ``GET /api/v1/logs`` returns.
   ``published`` (Okta writes it in UTC). So imported rows join the grants the adapter reads (``okta:<app>:<person>``).
 - **Idempotent:** rows that already exist are left alone, so re-importing a file, or files that overlap, changes
   nothing. One ``import`` receipt records the counts and each file's sha256 (the same files again: same receipt).
-- **Gaps:** the replay reads a day with no sign-ins as a day nobody used the app, so a hole in the history looks
-  like disuse. Both commands report ``longest_gap_days``: the longest run of days inside the stored history (every
-  source, every app) with no usage row at all. Check it before trusting a replay; a hole between an archive and
-  the live log shows up here.
+- **Coverage:** a day with no sign-in row only means "nobody used the app" if that day was read in full, so each
+  run also records, per watched app, the days it read (``store.coverage``). For an archive, a day counts as read if
+  the files hold at least one event of any type for it (an org logs every day; a day with none was not exported).
+  Proposals and the replay use only an app's unbroken run of covered days that reaches today (``rules.history``).
+- **Gaps:** both commands report, per watched app (``apps``), the first and last covered day, ``tail_gap_days``
+  (covered days missing between the last one and yesterday: a stopped collector shows here) and ``complete_from``
+  (where the run that counts starts; null when nothing is proposed for the app). They also report
+  ``longest_gap_days``: the longest run of days inside the stored history (every source, every app) with no usage
+  row at all.
 
-**collect** reads the live log since the stored cursor (first run: the whole days of the 90 Okta keeps) up to
-00:00 UTC today, through ``OktaAdapter.usage``, so only whole days are written. It maps the same way; which
+**collect** reads the live log from the day after the oldest "last covered day" among the watched apps (an app
+with none, such as one just added to ``OKTA_APPS``, or a first run: the whole days of the 90 Okta keeps) up to
+00:00 UTC today, through ``OktaAdapter.usage``, so only whole days are written, and records that span as covered
+for every watched app. It maps the same way; which
 events count is the adapter's ``usage`` rule. The rows and the receipt that holds the new cursor commit in one
 transaction, so a run killed midway leaves the old cursor and the next run reads that span again; re-reading is
 free because rows are idempotent. Each run re-reads the day before the cursor, for events Okta indexes late.
@@ -40,7 +47,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.engine import Connection, Engine
 
-from lpa import store
+from lpa import rules, store
 from lpa.receipts import Chain, canonical
 
 SYSTEM = {"user": "system", "agent": "lpa"}
@@ -57,6 +64,14 @@ class ImportFailed(Exception):
     """Nothing importable was given (no files, no watched apps). Never caught and ignored."""
 
 
+def published_day(ev: Any) -> date | None:
+    pub = ev.get("published") if isinstance(ev, dict) else None
+    try:
+        return date.fromisoformat(pub[:10]) if isinstance(pub, str) else None
+    except ValueError:
+        return None
+
+
 def parse_event(ev: Any, apps: frozenset[str], today: date) -> list[tuple[str, str, date]] | str:
     """The (person, app, day) rows one event counts as, else the skip reason."""
     if not isinstance(ev, dict):
@@ -66,11 +81,7 @@ def parse_event(ev: Any, apps: frozenset[str], today: date) -> list[tuple[str, s
     outcome = ev.get("outcome")
     if not isinstance(outcome, dict) or outcome.get("result") != "SUCCESS":
         return "not_success"
-    pub = ev.get("published")
-    try:
-        day = date.fromisoformat(pub[:10]) if isinstance(pub, str) else None
-    except ValueError:
-        day = None
+    day = published_day(ev)
     if day is None:
         return "published_bad"
     if day >= today:
@@ -142,17 +153,32 @@ def _insert_new(c: Connection, rows: Iterable[tuple[str, str, date]]) -> int:
     rows = [dict(user=u, app=a, day=d) for u, a, d in rows]
     if not rows:
         return 0
-    if c.dialect.name == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert
-    elif c.dialect.name == "postgresql":
-        from sqlalchemy.dialects.postgresql import insert
-    else:
+    if c.dialect.name not in ("sqlite", "postgresql"):
         raise ImportFailed(f"usage import supports SQLite and Postgres, not {c.dialect.name}")
     before = c.execute(select(func.count()).select_from(store.usage)).scalar() or 0
-    stmt = insert(store.usage).on_conflict_do_nothing(index_elements=["user", "app", "day"])
-    for i in range(0, len(rows), 5000):
-        c.execute(stmt, rows[i:i + 5000])
+    store.insert_new(c, store.usage, rows, ["user", "app", "day"])
     return (c.execute(select(func.count()).select_from(store.usage)).scalar() or 0) - before
+
+
+def _cover(c: Connection, apps: Iterable[str], days: Iterable[date]) -> int:
+    """Record the days as read in full for the apps; returns how many (app, day) rows were new."""
+    before = c.execute(select(func.count()).select_from(store.coverage)).scalar() or 0
+    store.put_coverage(c, apps, days)
+    return (c.execute(select(func.count()).select_from(store.coverage)).scalar() or 0) - before
+
+
+def app_history(c: Connection, apps: Iterable[str], today: date) -> dict[str, dict[str, Any]]:
+    """Per app: first and last covered day, ``tail_gap_days`` (missing between the last and yesterday) and
+    ``complete_from`` (the start of the run proposals use; null when there is none that reaches today)."""
+    out = {}
+    for a in sorted(set(apps)):
+        days = store.covered_days(c, a, today)
+        h = rules.history(c, a, today)
+        out[a] = {"first_day": days[0].isoformat() if days else None,
+                  "last_day": days[-1].isoformat() if days else None,
+                  "tail_gap_days": rules.tail_gap(c, a, today),
+                  "complete_from": None if isinstance(h, str) else h[0].isoformat()}
+    return out
 
 
 def longest_gap(c: Connection) -> int:
@@ -183,6 +209,7 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
     skipped: Counter = Counter()
     read = kept = 0
     days: set[date] = set()
+    read_days: set[date] = set()           # days the files hold any event for: read in full
     shas = []
     with store.tx(eng) as c:
         written = 0
@@ -191,6 +218,9 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
             rows: set[tuple[str, str, date]] = set()
             for ev in _events(f, skipped):
                 read += 1
+                d = published_day(ev)
+                if d is not None and d < today:
+                    read_days.add(d)
                 r = parse_event(ev, watched, today)
                 if isinstance(r, str):
                     skipped[r] += 1
@@ -199,10 +229,11 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
                 rows.update(r)
             days.update(d for _, _, d in rows)
             written += _insert_new(c, sorted(rows))
+        covered = _cover(c, watched, read_days)
         stats = {"files": len(files), "events_read": read, "kept": kept, "rows_written": written,
                  "earliest_day": min(days).isoformat() if days else None,
                  "latest_day": max(days).isoformat() if days else None,
-                 "longest_gap_days": longest_gap(c),
+                 "longest_gap_days": longest_gap(c), "apps": app_history(c, watched, today),
                  "skipped": sum(skipped.values()), "skipped_by_reason": dict(sorted(skipped.items()))}
         # the same files with nothing new written: the same receipt. New rows (say, a day that was still partial the
         # first time) get their own receipt, for that day's run.
@@ -210,11 +241,12 @@ def import_files(eng: Engine, chain: Chain, path: str | Path, *, apps: Iterable[
                                                           "apps": sorted(watched)})).hexdigest()
         R = store.receipts.c
         prior = c.execute(select(R.doc).where(R.idem.like(base + "%")).order_by(R.seq.desc()).limit(1)).scalar()
-        if not written and prior is not None:
+        if not written and not covered and prior is not None:
             rec = json.loads(prior)
         else:
+            again = f":{today.isoformat()}:{written}" + (f":{covered}" if covered else "")
             rec = chain.append("import", actor=SYSTEM, subject=IMPORT_SUBJECT, conn=c,
-                               idem=base + (f":{today.isoformat()}:{written}" if prior is not None else ""),
+                               idem=base + (again if prior is not None else ""),
                                data={**stats, "apps": sorted(watched), "file_sha256": shas})
     return {**stats, "receipt": rec["id"]}
 
@@ -236,16 +268,25 @@ def collect(eng: Engine, chain: Chain, adapter: Any, *, now: datetime | None = N
         return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
     until = midnight(now.astimezone(timezone.utc).date())            # whole days only
     oldest = midnight((now - timedelta(days=LIVE_DAYS)).astimezone(timezone.utc).date() + timedelta(days=1))
+    watched = _apps(adapter.apps)
     with eng.connect() as c:
-        last = cursor(c)
-    since = oldest if last is None else max(oldest, last - OVERLAP)
+        # each app from the day after its own last covered day; an app with none (new to OKTA_APPS, or a store from
+        # before coverage was recorded) from the oldest day Okta keeps. One read covers every watched app.
+        nexts = []
+        for a in watched:
+            days = store.covered_days(c, a, until.date())
+            nexts.append(midnight(days[-1] + timedelta(days=1)) if days else None)
+    since = oldest if None in nexts else max(oldest, min(nexts) - OVERLAP)  # type: ignore[type-var]
     rows = adapter.usage(since, until) if since < until else []
     days = {d for _, _, d in rows}
     with store.tx(eng) as c:
         written = _insert_new(c, rows)
+        if since < until:
+            _cover(c, watched, store.days_between(since.date(), until.date() - timedelta(days=1)))
         stats = {"since": since.isoformat(), "until": until.isoformat(), "rows_seen": len(rows),
                  "rows_written": written, "earliest_day": min(days).isoformat() if days else None,
-                 "latest_day": max(days).isoformat() if days else None, "longest_gap_days": longest_gap(c)}
+                 "latest_day": max(days).isoformat() if days else None, "longest_gap_days": longest_gap(c),
+                 "apps": app_history(c, watched, until.date())}
         rec = chain.append("import", actor=SYSTEM, subject=COLLECT_SUBJECT, idem=f"collect:{now.isoformat()}",
                            conn=c, data=stats)
     return {**stats, "receipt": rec["id"]}

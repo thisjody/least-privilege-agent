@@ -19,11 +19,10 @@ from lpa import rules, store
 from lpa.importers.okta_syslog import import_files
 from lpa.receipts import Chain, Signer
 
-psycopg = pytest.importorskip("psycopg", reason="Postgres tests need the postgres extra (psycopg)")
-
 
 @pytest.fixture(scope="module")
 def server():
+    pytest.importorskip("psycopg", reason="Postgres tests need the postgres extra (psycopg)")
     url = os.environ.get("LPA_TEST_PG_URL")
     if url:
         yield url
