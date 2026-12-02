@@ -9,7 +9,7 @@ path out, `7ecadda`, the third round (the undo message, a group in the test org,
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `967c25b` (the fifth round merged, the scan's F5 fix and two reviews of the fix diffs): **391 passed,
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `4139ee2` (the fifth round merged, two scans and three reviews of the fix diffs): **392 passed,
 8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
 (3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
 what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
@@ -205,6 +205,10 @@ back and that template switched to asking first.
   server or the app; the lock still covers the Okta and card checks). Three lows, fixed in `967c25b`: a session never signed in could make a change route or sign-out read a 16 MiB form
   (a change now checks the sign-in first, and sign-out reads at most 4 KiB; both tests red on the old code); and the
   large-answer test now posts a card answer rather than a sign-out.
+- **Security scan of `8a6153d`** (claude-security 0.13.1, whole repository, medium effort; verified, 39 of 39
+  researchers returned): 2 medium, 2 low. The change lock held while a body was read (already fixed in `992b87d`);
+  signed-out pages showing the history header, with each app and its dates (fixed in `4139ee2`, test red first); two
+  limits below (the stated length, the record check).
 - **Security scan** (claude-security 0.13.1, whole repository, medium effort, on `35d2d83`; verified, 44 of 44
   researchers returned): 5 findings, all low. A role with `|` or `#` crashing decide (the same as the blind review's,
   fixed); a form POST read in full before any check (fixed: no token, no read, `98f3f77`; no sign-in, no read, and sign-out over 4 KiB or a change over 16 MiB refused unread, `967c25b`);
@@ -321,6 +325,11 @@ back and that template switched to asking first.
 - A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on lid);
   several at once cost that many times over. Nothing limits concurrent requests; put a proxy limit in front if that
   matters.
+- The form cap reads the stated `Content-Length`. The server in the lock file (uvicorn with h11) refuses a chunked
+  body that also states a length and stops a longer body at the stated length (checked on lid); another server or
+  a proxy in front should do the same.
+- The record page's full check runs under one lock at most once a minute; while it runs, other viewers' record
+  checks wait on it and hold a worker thread each.
 - The agent's OpenFGA check trusts whatever answers on its configured address with the preshared key; run OpenFGA
   where only lpa can reach it (the setup script checks who holds the port once, when it starts the server).
 - A grant already gone when its card was approved has no change recorded, so each later `lpa reconcile` of that
