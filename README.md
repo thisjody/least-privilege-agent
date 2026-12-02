@@ -85,6 +85,9 @@ on Postgres only opening and upgrading a store and importing sign-ins are tested
   4. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
      `lpa policy-init policy.tuples --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
   5. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
+- **Name the org.** `--org` (or `LPA_ORG`, which the gate reads too) says where changes go. Every command that takes it
+  refuses to guess when `OKTA_ORG_URL` is set, and on a database `import-okta` loaded it accepts only `okta`: the
+  fake org changes only the database, yet writes the same signed records, so it would record removals Okta never made.
 - **What `import-okta` loads.** People and apps are keyed by Okta id, so sign-ins join to them. Run it again before
   each propose. A run that finds nothing new writes nothing. An assignment Okta no longer has is marked removed, never
   deleted. Any Okta error stops it before it writes anything. From each person it reads:
@@ -136,7 +139,7 @@ on Postgres only opening and upgrading a store and importing sign-ins are tested
 2. **The agent's calls.** The agent never completes a call the policy didn't allow for the named person. Policy errors, timeouts and a record that can't be written are all a no.
 3. **The record.** The record verifies. A crash anywhere in apply or undo never applies twice and never loses a record.
 
-Each guarantee is a property test (`tests/test_invariants_*.py`), run against fakes that are shown to fail when the code under test is broken. The policy fake is checked case for case against a real OpenFGA server. They hold exactly when one process changes access at a time on SQLite: run `auto`, `reconcile` and the imports from one schedule, with `lpa reconcile` on it too. If the dashboard and a scheduled run act on the same class in the same moment, one removal can get through after an undo or a template change; it is on the record, and `reconcile` puts back an undone one. `VERIFICATION.md` lists what ran, on which commit, and where the edges are.
+Each guarantee is a property test (`tests/test_invariants_*.py`), run against fakes that are shown to fail when the code under test is broken. The policy fake is checked case for case against a real OpenFGA server. They hold exactly when one process changes access at a time on SQLite: run `lpa auto --org okta`, `lpa reconcile --org okta` and the imports from one schedule. If the dashboard and a scheduled run act on the same class in the same moment, one removal can get through after an undo or a template change; it is on the record, and `reconcile` puts back an undone one. `VERIFICATION.md` lists what ran, on which commit, and where the edges are.
 
 ## License
 

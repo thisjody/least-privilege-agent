@@ -1,6 +1,7 @@
 """The nouns. Plain frozen dataclasses; storage maps them to rows (store.py)."""
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from collections.abc import Iterable
@@ -46,6 +47,18 @@ class Proposal:
     evidence: dict[str, Any] = field(default_factory=dict)
 
 
+_ESC = {"%": "%25", "|": "%7C", "#": "%23"}
+_UNESC = re.compile("%(25|7C|23)")
+
+
+def _esc(s: str) -> str:
+    return "".join(_ESC.get(ch, ch) for ch in s)
+
+
+def _unesc(s: str) -> str:
+    return _UNESC.sub(lambda m: {"25": "%", "7C": "|", "23": "#"}[m.group(1)], s)
+
+
 @dataclass(frozen=True)
 class ClassKey:
     app: str
@@ -53,14 +66,27 @@ class ClassKey:
     reason: str
 
     def id(self) -> str:
-        return f"{self.app}|{self.permset}|{self.reason}"
+        """``app|permset|reason``, each part with ``%``, ``|`` and ``#`` written ``%25``, ``%7C`` and ``%23``, so any
+        role Okta's free-text profile holds round-trips. A part without those characters is written as it is, so an id
+        stored before this encoding keeps matching."""
+        return "|".join(_esc(x) for x in (self.app, self.permset, self.reason))
 
     @classmethod
     def parse(cls, s: str) -> "ClassKey":
         """A class row id is the key's id, plus ``#N`` for the Nth batch of the same key (a later batch holds grants
-        that became candidates after an earlier batch was answered)."""
-        a, p, r = s.split("#", 1)[0].split("|")
-        return cls(a, p, r)
+        that became candidates after an earlier batch was answered).
+
+        An id the old encoding stored with a raw ``|`` or ``#`` in the role still reads: the batch is a trailing
+        ``#<digits>``, the app is before the first ``|`` and the reason after the last (neither ever held one)."""
+        body, sep, n = s.rpartition("#")
+        if sep and n.isascii() and n.isdigit():
+            s = body
+        parts = s.split("|")
+        if len(parts) == 3:
+            return cls(*(_unesc(x) for x in parts))
+        if len(parts) > 3:      # the old encoding, role written as it was
+            return cls(parts[0], "|".join(parts[1:-1]), parts[-1])
+        raise ValueError(f"not a class id: {s!r}")
 
 
 # A template's approver is one person (their Okta login) or an Okta group, written ``group:<name>``.

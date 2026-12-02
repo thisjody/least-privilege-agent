@@ -27,14 +27,45 @@ def _adapter(eng, which: str):
     if which == "okta":
         from lpa.adapters.okta import OktaAdapter
         return OktaAdapter.from_env()
+    if which != "fake":
+        raise click.ClickException(f"unknown org {which!r}: fake or okta")
     from lpa.adapters.fake import FakeOrg
     return FakeOrg(eng)
 
 
+def _holds_okta(eng) -> bool:
+    """Whether this database holds access imported from Okta (``import-okta`` grant ids start ``okta:``)."""
+    from sqlalchemy import select
+    g = store.grants
+    with eng.connect() as c:
+        return c.execute(select(g.c.id).where(g.c.id.like("okta:%")).limit(1)).first() is not None
+
+
+def _org(eng, org: str | None) -> str:
+    """Which org a command changes. The fake org changes only this database and writes the same signed records as a
+    real change, so it is never picked silently: with OKTA_ORG_URL set, the org must be named; on a database
+    imported from Okta, only okta is allowed (the fake would record removals and undos Okta never saw)."""
+    okta_data = _holds_okta(eng)
+    if org == "fake" and okta_data:
+        raise click.ClickException("this database holds access imported from Okta, and the fake org would record "
+                                   "changes Okta never made: use --org okta (or LPA_ORG=okta)")
+    if org is None:
+        if okta_data:
+            raise click.ClickException("this database holds access imported from Okta: name the org with --org okta "
+                                       "(or LPA_ORG=okta)")
+        if os.environ.get("OKTA_ORG_URL"):
+            raise click.ClickException("OKTA_ORG_URL is set, so name the org: --org okta, or --org fake for the local "
+                                       "fake org (or set LPA_ORG)")
+        return "fake"
+    return org
+
+
 db_opt = click.option("--db", default=None, help="Database URL (default LPA_DB or sqlite:///lpa.db).")
 today_opt = click.option("--today", default=None, help="Pretend today is this ISO date (for the demo).")
-adapter_opt = click.option("--org", type=click.Choice(["fake", "okta"]), default="fake",
-                           help="Where changes go: the local fake org, or the Okta org in OKTA_ORG_URL.")
+adapter_opt = click.option("--org", type=click.Choice(["fake", "okta"]), default=None, envvar="LPA_ORG",
+                           help="Where changes go: the local fake org, or the Okta org in OKTA_ORG_URL (default "
+                                "LPA_ORG). Must be named when OKTA_ORG_URL is set; only okta on a database imported "
+                                "from Okta.")
 
 
 @click.group()
@@ -151,6 +182,7 @@ def policy_init(db, today, org, out, user, withhold):
     """Write the agent's side of the policy (for LPA_TUPLES, or to load into OpenFGA) for the current org.
     With the fake org, also give USER their own access to every app there (with Okta, Okta already holds it)."""
     eng, _ = _ctx(db)
+    org = _org(eng, org)
     rows = policy_tuples(eng, user=user, withhold=tuple(withhold))
     with open(out, "w") as f:
         f.write("\n".join(rows) + "\n")
@@ -178,7 +210,8 @@ def propose(db, today, agent, as_user):
 
 
 def _fresh_adapter(eng, org):
-    """The adapter, after re-reading each Okta app's provisioning (the fake org has none)."""
+    """The adapter, after re-reading each Okta app's provisioning (the fake org has none). ``org`` is resolved by
+    ``_org`` first."""
     adapter = _adapter(eng, org)
     if org == "okta":
         with store.tx(eng) as c:
@@ -195,8 +228,8 @@ def decide(db, today, org):
     which apps have provisioning on (those never go automatically)."""
     from lpa import decide as decide_mod
     eng, chain = _ctx(db)
-    if org == "okta":
-        _fresh_adapter(eng, org)
+    if _org(eng, org) == "okta":
+        _fresh_adapter(eng, "okta")
     out = decide_mod.decide(eng, chain, today=_today(today))
     for d in out:
         click.echo(f"{d.route:5} {d.severity:4} {d.replay.k:>4} of {d.replay.n:<5} {d.key.id()}  {d.why}")
@@ -213,7 +246,7 @@ def auto(db, today, org):
     from lpa import apply
     from lpa import decide as decide_mod
     eng, chain = _ctx(db)
-    adapter = _fresh_adapter(eng, org)
+    adapter = _fresh_adapter(eng, _org(eng, org))
     decide_mod.decide(eng, chain, today=_today(today))
     click.echo(json.dumps(apply.run_auto(eng, chain, adapter, today=_today(today))))
 
@@ -225,7 +258,7 @@ def reconcile(db, org):
     """Finish any change a crash left half done. Safe to run any number of times."""
     from lpa import apply
     eng, chain = _ctx(db)
-    click.echo(json.dumps(apply.reconcile(eng, chain, _fresh_adapter(eng, org))))
+    click.echo(json.dumps(apply.reconcile(eng, chain, _fresh_adapter(eng, _org(eng, org)))))
 
 
 @main.command()
@@ -241,7 +274,7 @@ def serve(db, today, org, host, port):
     if os.environ.get("LPA_DEV_USER", "").strip() and host not in ("127.0.0.1", "localhost"):
         raise click.ClickException("LPA_DEV_USER skips sign-in, so the dashboard serves only 127.0.0.1 or localhost.")
     eng, chain = _ctx(db)
-    uvicorn.run(create_app(eng, chain, _fresh_adapter(eng, org), today=_today(today)), host=host, port=port)
+    uvicorn.run(create_app(eng, chain, _fresh_adapter(eng, _org(eng, org)), today=_today(today)), host=host, port=port)
 
 
 @main.command()

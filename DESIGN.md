@@ -62,6 +62,7 @@ src/lpa/
 - `decide.replay(c, key: ClassKey, *, today, window_days=90, horizon_days=30) -> Replay`. At each past monthly cut date the history allows, apply the same rule to the same class. n is the grants it would have cut; k is those whose user used the app within `horizon_days` after the cut. Cuts fit inside the app's own run from `rules.history` (none if it has none). `days_seen` is that run's length.
 - `decide.decide(eng, chain, *, today) -> list[DecidedClass]`.
   - It groups `store.proposals` by ClassKey.
+  - A class id is `app|permset|reason` (plus `#N` for a later batch), each part with `%`, `|` and `#` written `%25`, `%7C` and `%23`; a part without them is written as it is, so ids stored before stay the same. `ClassKey.parse` also reads ids the old encoding stored with a raw `|` or `#` in the role (app before the first `|`, reason after the last). Migration: none needed. A role holding `%` now gets a different id (`%` is written `%25`): its open row still matches by key, but its evidence hash changes once (a card open across the upgrade must be reopened) and the agent's `list_groups` shows no state for its old row. An old id whose role held the literal text `%25`, `%7C` or `%23`, or ended in `#<digits>`, reads differently.
   - Class severity is the max over its grants.
   - Route: `auto` iff the app does not push deprovisioning (`store.apps.provisioning`), its history reaches today (`rules.history`; else a card naming why), the template exists, `template.auto`, severity ≤ `template.ceiling`, severity != HIGH, `replay.rate <= template.threshold`, and `replay.n >= MIN_N`. Otherwise `card`. A provisioning class's row and receipt carry `provisioning: true` and the card's warning, and `provisioning` enters its `evidence_hash`.
   - It writes `store.classes` rows with `evidence_hash = sha256(canonical({key, grant_ids, replay, severity}))`, plus one `decide` receipt per class.
@@ -90,6 +91,7 @@ src/lpa/
 
   Undo is symmetrical (idems `undo:{apply_done_id}` and `undone:{undo_intent_id}`).
 - `apply.reconcile(eng, chain, adapter) -> dict` finds intents without a done receipt, asks `adapter.exists`, and writes the missing done receipt (or re-runs the step). It is safe to run any number of times.
+- The CLI picks the adapter for `decide`, `auto`, `reconcile`, `serve` and `policy-init` with `cli._org`: `--org`, else `LPA_ORG`. Neither given: the fake org, unless `OKTA_ORG_URL` is set or the database holds `okta:` grants, which refuse. `--org fake` on a database holding `okta:` grants refuses too. The fake writes the same apply/undo receipts as a real change, so it never runs against Okta's data.
 
 ### Part G: policy, gateway and agent
 - `policy/model.fga` is one OpenFGA model (DSL) for the agent's side only: `user:<id> can_call tool:<name>` (the person lets the agent call it: the leash, which only this system records), `agent:<id> can_call tool:<name>` and `agent:<id> reader app:<name>` (the agent's own permission set). A person's own app access is never a tuple.

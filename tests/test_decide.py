@@ -344,7 +344,7 @@ def test_lpa_auto_decides_again_before_removing(eng, tmp_path, monkeypatch):
         store.put_usage(c, [("a", "X", ago(1))])                # a uses X again after the decide
     monkeypatch.setenv("LPA_DB", str(eng.url))
     monkeypatch.setenv("LPA_KEY", str(tmp_path / "k.pem"))
-    r = CliRunner().invoke(main, ["auto", "--today", TODAY.isoformat()])
+    r = CliRunner().invoke(main, ["auto", "--org", "fake", "--today", TODAY.isoformat()])
     assert r.exit_code == 0, r.output
     with eng.connect() as c:
         present = dict(c.execute(select(store.grants.c.id, store.grants.c.present)).all())
