@@ -36,7 +36,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from lpa import receipts, store
+from lpa import receipts, rules, store
 from lpa.models import SEVERITY_ORDER, ClassKey, Replay, Template, approver_group, in_group, to_dict
 
 log = logging.getLogger("lpa.web")
@@ -109,9 +109,28 @@ def _identity() -> tuple[str | None, Any, str, bool]:
     return None, oidc, secret, base.startswith("https://")
 
 
-def history_days(c: Any) -> int:
-    lo, hi = store.history_span(c)
-    return (hi - lo).days + 1 if lo and hi else 0
+def history_header(c: Any, today: date) -> dict[str, str]:
+    """The header's history pill. Unused is measured on each app's own unbroken run of fully read days that reaches
+    today (``rules.history``), so the pill gives the shortest and longest of those runs, flags each app whose run
+    doesn't reach today, and names every app's run in its title."""
+    present = select(store.grants.c.app).where(store.grants.c.present.is_(True)).distinct()
+    apps = sorted(set(c.execute(select(store.coverage.c.app).distinct()).scalars()) | set(c.execute(present).scalars()))
+    runs, stale, lines = [], 0, []
+    for a in apps:
+        h = rules.history(c, a, today)
+        if isinstance(h, str):
+            stale += 1
+            lines.append(f"{a}: {h}")
+        else:
+            runs.append((h[1] - h[0]).days + 1)
+            lines.append(f"{a}: {_plural(runs[-1], 'day')}, {h[0].isoformat()} to {h[1].isoformat()}")
+    lo, hi = min(runs, default=0), max(runs, default=0)
+    text = "History: " + (f"{hi} days" if lo == hi else f"{lo}–{hi} days")
+    if stale:
+        text += f" · {_plural(stale, 'app')} not current"
+    title = "Unbroken days of fully read sign-ins per app, up to today:\n" + "\n".join(lines) if lines \
+        else "No app's sign-ins have been read yet"
+    return {"text": text, "title": title, "warn": "warn" if stale else ""}
 
 
 def _plural(n: int, word: str) -> str:
@@ -295,9 +314,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
 
     def render(request: Request, name: str, status: int = 200, **ctx: Any) -> HTMLResponse:
         with eng.connect() as c:
-            days = history_days(c)
+            hist = history_header(c, today)
         ctx.setdefault("user", dev_user or request.session.get("user"))
-        ctx.update(csrf=csrf(request), history_days=days, flash=request.session.pop("flash", None),
+        ctx.update(csrf=csrf(request), history=hist, flash=request.session.pop("flash", None),
                    page=name.removesuffix(".html"), can_sign_out=oidc is not None, today=today)
         return HTMLResponse(jenv.get_template(name).render(**ctx), status_code=status)
 

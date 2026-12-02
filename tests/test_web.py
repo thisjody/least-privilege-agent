@@ -33,6 +33,8 @@ def _seed(eng, chain):
     with store.tx(eng) as c:
         store.put_users(c, [User(f"u{i}", "contractor" if i % 4 == 0 else "employee", "eng") for i in range(PER_CLASS)])
         store.put_usage(c, [("u1", "slack", TODAY - timedelta(days=d)) for d in range(365)])
+        store.put_coverage(c, [cid.split("|")[0] for cid, *_ in CLASSES],
+                           store.days_between(TODAY - timedelta(days=365), TODAY - timedelta(days=1)))
         for cid, sev, k, n, route, approver in CLASSES:
             app, permset, reason = cid.split("|")
             ids = [f"{app}-{i:02d}" for i in range(PER_CLASS)]
@@ -132,7 +134,7 @@ def test_every_page_renders(as_user, fake_apply):
     assert "Remove member access to slack from 12 accounts that haven&#39;t used it in 90 days." in cards
     assert "0 of 340 past cases would have broken in the last year." in cards
     assert "2 of 40 past cases would have broken in the last year (5%)." in cards
-    assert "zoom" not in cards                          # auto classes never become cards
+    assert "zoom" not in cards.split("<main")[1]        # auto classes never become cards (the header names every app)
     assert "zoom" in cl.get("/applied").text
     assert "all 1 records are signed and in order" in cl.get("/record").text
     assert cl.get("/", follow_redirects=False).headers["location"] == "/cards"
@@ -142,6 +144,55 @@ def test_header_shows_history_days(as_user, fake_apply):
     cl = as_user("alice")
     for p in PAGES:
         assert "History: 365 days" in cl.get(p).text, p
+
+
+def _header(html):
+    """The header's history pill: (its title, its text)."""
+    m = re.search(r'<span class="history[^"]*" title="([^"]*)">([^<]*)</span>', html)
+    return m.group(1), m.group(2)
+
+
+def test_header_history_is_per_app(world, as_user, fake_apply):
+    """History is read per app, so the header gives the range of each app's unbroken run that reaches today, names
+    each app's run in its title, and flags an app whose history stops before today."""
+    eng, _ = world
+    with store.tx(eng) as c:
+        c.execute(store.coverage.delete().where(store.coverage.c.app.in_(["github", "jira"])))
+        store.put_coverage(c, ["github"], store.days_between(TODAY - timedelta(days=30), TODAY - timedelta(days=1)))
+        store.put_coverage(c, ["jira"], store.days_between(TODAY - timedelta(days=200), TODAY - timedelta(days=40)))
+    cl = as_user("alice")
+    for p in PAGES:
+        title, text = _header(cl.get(p).text)
+        assert "History: 30\u2013365 days" in text and "1 app not current" in text, (p, text)
+        assert "github: 30 days" in title and "slack: 365 days" in title, title
+        assert "jira: stops at 2026-10-17" in title, title
+
+
+def test_header_flags_an_app_with_no_history(world, as_user, fake_apply):
+    eng, _ = world
+    with store.tx(eng) as c:
+        c.execute(store.coverage.delete().where(store.coverage.c.app == "aws"))
+    title, text = _header(as_user("alice").get("/cards").text)
+    assert "History: 365 days" in text and "1 app not current" in text, text
+    assert "aws: has no days recorded as read in full" in title, title
+
+
+def test_rejected_flash_names_the_app_decoded(world, as_user, fake_apply):
+    """A class id percent-encodes %, | and # in each part; the flash names the app as it is, not as encoded."""
+    from lpa.models import ClassKey
+    eng, _ = world
+    cid = ClassKey("pay|roll%", "member", "unused").id()
+    with store.tx(eng) as c:
+        c.execute(insert(store.classes), [dict(
+            id=cid, severity="LOW", grant_ids="[]", replay_k=0, replay_n=0, days_seen=365, route="card",
+            why="Needs an approver: test class.", state="pending", evidence_hash="hash-payroll-v1")])
+    cl = as_user("alice")
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(cl.get("/cards").text), "class_id": cid,
+                                       "evidence_hash": "hash-payroll-v1", "answer": "rejected"},
+                follow_redirects=False)
+    payload = r.cookies["lpa_session"].split(".")[0]
+    text = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["flash"]["text"]
+    assert text == "Rejected. Nothing was removed from pay|roll%.", text
 
 
 def test_cards_riskiest_first(as_user, fake_apply):

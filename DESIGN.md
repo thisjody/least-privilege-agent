@@ -112,7 +112,7 @@ src/lpa/
   - **Applied**: auto and approved classes with an undo button.
   - **Templates**: edit approver, auto, threshold, ceiling and daily cap; each save writes a `template_edit` receipt.
   - **Receipts**: the latest receipts, and the `verify` result.
-  - The header always says "History: N days" (from `store.history_span`).
+  - The header says "History: N days", or "History: N–M days" when apps differ: the shortest and longest of each app's unbroken run of fully read days that reaches today (`rules.history`, the run unused is measured on). It adds "· K apps not current" for apps (with coverage or a present grant) whose run doesn't reach today, and its title names every app's run or the reason it has none.
 - Identity: `LPA_DEV_USER` for local, or Okta OIDC (authorization code + PKCE) against `OKTA_ORG_URL` with `OKTA_CLIENT_ID`/`OKTA_CLIENT_SECRET`. The signed-in person is the approver identity passed to `apply.approve`. Each change (answer, undo, template edit) first asks Okta about the person (`OktaAdapter.person_now`: account on, the names of groups of type `OKTA_GROUP` only, so an imported `APP_GROUP` with an approver group's name never counts; any error refuses the change), so Okta sign-in needs `--org okta`. The cookie carries a sign-in id the process keeps in memory; sign-out or a restart ends it. Changes run one at a time: a change waiting its turn makes its checks (CSRF, Okta, the card's state) when the turn comes, then runs in a worker thread, so a long approve or undo (Okta requests per grant, a rate-limit wait) never stalls other requests.
 - CSRF token on every POST.
 - The words are plain admin words. No "invariant" and no "receipt chain" in the UI. Say "record" and "signed".
