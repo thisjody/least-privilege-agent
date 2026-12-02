@@ -664,3 +664,22 @@ def test_a_double_submit_answers_once_and_says_so(world, as_user, fake_apply):
         payload = r.cookies["lpa_session"].split(".")[0]
         return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))["flash"]["text"]
     assert flash(out["a"]).startswith("Rejected.") and "already answered" in flash(out["b"])
+
+
+def test_a_post_with_no_session_is_refused_before_its_body_is_read(as_user, monkeypatch):
+    """Security scan F5: a POST from no session (no CSRF token issued) is refused before its form is parsed."""
+    from starlette.requests import Request
+    parsed, orig = [], Request.form
+    monkeypatch.setattr(Request, "form", lambda self, *a, **k: parsed.append(1) or orig(self, *a, **k))
+    cl = as_user("alice")                                    # no page fetched: the session holds no CSRF token
+    r = cl.post("/logout", data={"csrf": "x"})
+    assert r.status_code == 403 and not parsed
+
+
+def test_an_oversized_form_is_refused_unread(as_user):
+    """Security scan F5: a form body past the cap is refused (413) on its Content-Length, never read."""
+    cl = as_user("alice")
+    tok = csrf_of(cl.get("/cards").text)
+    body = f"csrf={tok}&pad=".encode() + b"a" * (300 * 1024)
+    r = cl.post("/logout", content=body, headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 413
