@@ -7,7 +7,7 @@ Your IAM admin can't approve 10,000 suggestions. This is an agent that proposes 
 - **Routed.**
   - A class goes automatically only if its permission set's template allows it, it isn't high-risk, its break rate is inside the template's limit, and there are enough past cases to trust.
   - Everything else is one card for that permission set's approver, riskiest first.
-- **The agent can't change anything.** It has no tool that removes access. Every call it makes is checked for a named person: the agent's own permissions in OpenFGA, and the person's access to the app asked of the org (Okta) live, on that same call. Any error is a no.
+- **The agent can only propose, and only what the rules find.** It has no tool that removes access: `propose_cut` writes the proposals the rules give for a class, and those go through the same replay and routing as any other, so under a template that allows it they can be removed automatically. Every call it makes is checked for a named person: the agent's own permissions in OpenFGA, and the person's access to the app asked of the org (Okta) live, on that same call. Any error is a no.
 - **Everything is on the record.** Every call, decision, approval, change and undo is a signed, hash-chained record that anyone can check offline with the public key. On its own that proves the record is intact under the key shipped with it; anchors kept by whoever checks the record (below) also prove the key holder didn't rewrite it. Undo is one click.
   - **The drift guard:** undoing an automatic class turns that template's automatic removal off.
 
@@ -29,7 +29,7 @@ The org it seeds is synthetic, at the scale of a mid-size company: 4,490 people 
 
 What one run looks like (today = 2026-11-26, seed 7):
 - **Proposed:** 9,721 grants in 13 classes. The agent's own permission set leaves out netsuite, so its one call there was refused and recorded.
-- **Automatic:** 8 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow.
+- **Automatic:** 8 classes. Each is applied up to its permission set's daily cap (500); the rest wait for tomorrow. Applied shows 7 of them: one permission set's cap was used up by another class first, so its 8th class waits for tomorrow.
 - **Cards:** 5, across high, medium and low risk. Three of them stand out:
   - Seasonal tax-prep access: *"144 of 499 past cases would have broken (28.9%)"*. The replay is what keeps it from going automatically.
   - Quarterly service jobs: *"5 of 5 past cases would have broken"*.
@@ -41,7 +41,7 @@ approver of the tax-prep card, and only a permission set's approver can act on i
 2. Undo an automatic class. **Applied** names each one's approver. Stop the dashboard and reopen the same demo as
    one of them with `scripts/demo.sh --serve-as it.lead`, then undo. Everything comes back, and that template stops
    going automatically.
-3. Open **Record** and see the check line.
+3. Open **Record** and see the check line. The record grows with each approve and undo, so its count is higher than step 5's.
 
 The demo already checked its record offline (step 5, in `demo/`). To do it yourself:
 ```
@@ -54,6 +54,14 @@ uv run --project .. lpa verify record.jsonl record.jsonl.pub.pem
 `.venv`.)
 
 A signature proves who wrote the record, not that the key holder didn't rewrite it and sign it again. So `lpa anchor <dir or gs://bucket/prefix>` (run it on a schedule; for `gs://`, set `LPA_ANCHOR_TOKEN` to an access token for the writer) writes the latest record id where the key holder can add but not change or delete: a bucket owned by whoever checks the record, with the writer given only create and read. Then `lpa verify ... --anchors <downloaded anchors>` also fails if any anchored record changed or the record got shorter.
+
+## Tests
+
+`uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. The live tests are skipped without an Okta org
+(see DESIGN.md), and so are the 2 Postgres store tests that need a server, unless you add `--extra postgres` and
+point them at one (see VERIFICATION.md).
+`tests/test_authz_contract.py` downloads the pinned OpenFGA release (Linux, network needed) and skips offline, so
+counts differ there. VERIFICATION.md gives the counts on the tested commit.
 
 ## Parts
 
@@ -84,8 +92,9 @@ on Postgres only opening and upgrading a store and importing sign-ins are tested
      the dashboard edits it after that. A grant whose app user profile has no `privilege` attribute counts as admin,
      which is high risk and always a card, so add `privilege` (read, write or admin) to the app's profile for any
      class to go automatically.
-  4. `lpa propose --as-user <you>` (with `LPA_ORG=okta` and the policy from
-     `lpa policy-init policy.tuples --org okta --user <you>`; you are an Okta user id or login), then `lpa decide --org okta`.
+  4. `lpa policy-init policy.tuples --org okta --user <you>` (you are an Okta user id or login), then
+     `export LPA_ORG=okta LPA_TUPLES=policy.tuples` (or the `OPENFGA_*` exports from `scripts/live_openfga.sh`
+     instead of `LPA_TUPLES`), then `lpa propose --as-user <you>` and `lpa decide --org okta`.
   5. `lpa auto --org okta`, `lpa serve --org okta` and `lpa reconcile --org okta` make and undo the changes.
 - **Name the org.** `--org` (or `LPA_ORG`, which the gate reads too) says where changes go. Every command that takes it
   refuses to guess when `OKTA_ORG_URL` is set, and on a database `import-okta` loaded it accepts only `okta`: the
