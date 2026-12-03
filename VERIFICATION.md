@@ -5,7 +5,7 @@ fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (af
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
 path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
 `3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it). The latest code is
-`af46ae2`, then `6163a7e` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
+`af46ae2`, then `368f4a5` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
 other commits after it change only these docs and `.gitignore`.
 
 ## The suite
@@ -328,7 +328,7 @@ back and that template switched to asking first.
 - **Taking the hosted-gateway path out.** An earlier version ran the agent's tool calls through a hosted gateway
   (Arcade); that path was taken out, which only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
   run; not a new scan or blind review.
-- **The owner's walk of the demo dashboard as an approver (12/3)**, fixed on `fix/walk` (code `6163a7e`). Each fix
+- **The owner's walk of the demo dashboard as an approver (12/3)**, fixed on `fix/walk` (code `368f4a5`). Each fix
   has a failing test first in `tests/test_web.py`; the tests named "red" failed on the unfixed code and pass now,
   and the ones named "guard" passed on the old code too and hold the server behaviour that must not change:
   - **Enter approved a whole card.** On `c27c320` a card form's first submit button was "Approve all"
@@ -360,6 +360,23 @@ back and that template switched to asking first.
     `test_a_template_whose_app_deprovisions_says_it_always_asks`, `test_a_template_with_one_deprovisioning_app_names_it`.
   - **Record.** The Record page didn't show how entries link. Each row now shows its id and the id it follows (12
     hex, the full value on hover). Red: `test_the_record_shows_each_entry_and_the_one_it_follows`.
+  - **Review round 3** (a blind review of `c27c320..e6d67c5`; nothing blocking), fixed in `368f4a5`:
+    - "Remove N checked, keep 0" (every box checked) was always refused by `apply.approve` (approve-except needs an
+      account to keep) and the page said "the card may have changed"; "Remove 0 checked, keep N" recorded an
+      approval that removed nothing. The test fake didn't model apply's rule; it does now. The dashboard refuses
+      both before apply (400, naming "Approve: remove all" or "Reject: keep all", nothing recorded), and the button
+      is served disabled and enabled by `app.js` only while some boxes are checked and some aren't. Red:
+      `test_remove_checked_with_all_or_none_checked_is_refused` (both cases),
+      `test_remove_checked_is_served_disabled_while_every_box_is_checked`.
+    - A template saved on any `do` but `none`, a missing one included; it now needs `do=save` (400 otherwise; the
+      tests that posted without it send it). Red: `test_a_template_save_needs_the_save_button`.
+    - The read-only facts showed a stored `HIGH` ceiling as "High" while the page said Medium; they now say "Medium
+      (High is never automatic)". Red: `test_read_only_facts_show_the_ceiling_that_applies`.
+    - With scripts on, Enter was stopped silently; `app.js` now says why in a polite live region ("Nothing was
+      answered. Press one of the buttons to answer this card." / "Not saved. Press Save to save."). Red (markup):
+      `test_every_answer_and_template_form_has_a_polite_live_message`.
+    - DESIGN described the default button in Chromium's terms; it now states the spec/Firefox and Chromium/WebKit
+      behaviours and why the default is an enabled no-op.
 
   **Browser check** (12/3, headless Chromium through Playwright 1.65.2, on the lid Linux box, against fresh demos of
   `6163a7e` and `c27c320` cloned from a bundle; dev user `finance.lead`, the tax-prep card of 144 accounts; each
@@ -373,13 +390,21 @@ back and that template switched to asking first.
     and off ("Not saved"); clicking Save still saved and signed one `template_edit`.
   - `6163a7e`: with "Show all", select-all unchecked and 3 boxes checked, the button read "Remove 3 checked, keep
     141"; clicking it recorded one `approve` (`approved_except`) and removed exactly those 3.
-  - `c27c320`, for comparison: Enter on an account box posted `answer=approved` and removed the whole card (116 done
-    in the default view, 141 with "Show all", by the export taken right after); Enter in a template field saved it.
+  - `368f4a5` (rerun of all the above on it, same results), plus: "Remove N checked, keep M" was disabled as served
+    (JS on and off), at none checked and at all checked, and enabled at 1 checked; Enter with scripts on showed the
+    live message on a card and on a template; a hand-made POST of remove-checked with every box checked, and with
+    none, got 400 with the messages above and added no record.
+  - `c27c320`, for comparison: Enter on an account box posted `answer=approved` and approved the whole card (116 to
+    143 removals done by the export taken right after, across runs and views); Enter in a template field saved it.
   - Every export verified ("all signed, chain intact").
 
-  Full suite on `6163a7e`, on a Linux box without a Postgres: **426 passed, 10 skipped** (412 + 14 new tests). Not
-  run on these fixes: other browsers (Firefox, Safari), and a screen reader. No blind review or security scan has
-  run on this diff yet.
+  Full suite on `368f4a5`, on a Linux box without a Postgres: **432 passed, 10 skipped** (412 + 20 new tests).
+  **Reviews of this diff:** a claude-security scan (high effort) of `c27c320..e6d67c5`: 0 findings, but its
+  researchers saw `app.js` and the templates only through the diff; the blind review of the same range read them
+  in full and found nothing blocking (its findings are the round-3 fixes above, and one stated limit below). The
+  round-3 fixes (`e6d67c5..368f4a5`) have had neither. Not run: other browsers (Firefox, Safari), a screen reader.
+  Without scripts "Remove N checked, keep M" stays disabled (its counts can't follow the boxes), so keeping some
+  accounts and removing others needs scripts; "Approve: remove all" and "Reject: keep all" work without them.
 
 - **The diff of `7ecadda`'s round** (the undo message and the fixture group) had one independent review. It found that an
   older held record could make the message say "restored" while the access was gone and the org wasn't answering;
@@ -387,6 +412,12 @@ back and that template switched to asking first.
 - **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
 
 ## Not covered
+
+- The Templates page's "Always asks" (an app that deprovisions on removal) is read for display only: it counts an
+  app as unknown-so-on when any present grant on it has an `okta:` id and the app was never read, across every
+  permission set, while `decide` looks only at the class's own grants. So a template can say "Always asks" for a
+  class that `decide` would still route automatically. `decide` is what routes; the label can be wrong, the
+  routing can't.
 
 **What Okta can't tell us**
 - Undo for an `inactive_user` or `contractor_ended` class puts back an assignment for a person whose account is
