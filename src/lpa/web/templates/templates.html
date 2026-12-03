@@ -7,7 +7,9 @@
 </div>
 {% for t in rows %}
 <section class="card tpl">
-  <header class="card-head"><h2>{{ t.permset }}</h2>{% if t.auto %}<span class="badge on">Automatic on</span>{% else %}<span class="badge">Asks first</span>{% endif %}</header>
+  <header class="card-head"><h2>{{ t.permset }}</h2>{% if t.auto and t.never %}<span class="badge">Always asks</span>{% elif t.auto %}<span class="badge on">Automatic allowed</span>{% else %}<span class="badge">Asks first</span>{% endif %}</header>
+  {% if t.deprov %}<p class="warn">Removing access on {{ t.deprov|join(", ") }} may delete the account in the app, so {{ "those removals always come" if not t.never else "removals here always come" }} as cards{% if t.auto %}, whatever this template allows{% endif %}.</p>{% endif %}
+  {% if t.auto and not t.never %}<p class="small">Allowed is not the same as automatic: a group of removals still comes as a card when it is high risk or its risk is above this template's highest ({{ {"LOW": "Low", "MED": "Medium", "HIGH": "Medium"}[t.ceiling] }}), more than {{ '%g' % (t.threshold * 100) }}% of past cases would have broken, there are fewer than {{ t.min_n }} past cases to check, or the app's sign-in history doesn't reach today.</p>{% endif %}
   {% if t.can_act %}
   <form method="post" action="/templates/save" class="grid">
     <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -24,7 +26,7 @@
   {% else %}
   <dl class="facts">
     <dt>Approver</dt><dd>{{ t.approver }}</dd>
-    <dt>Automatic</dt><dd>{{ "On" if t.auto else "Off" }}</dd>
+    <dt>Automatic</dt><dd>{{ "Allowed" if t.auto else "Off" }}</dd>
     <dt>Break rate allowed</dt><dd>{{ '%g' % (t.threshold * 100) }}%</dd>
     <dt>Highest risk</dt><dd>{{ {"LOW": "Low", "MED": "Medium", "HIGH": "High"}[t.ceiling] }}</dd>
     <dt>Daily limit</dt><dd>{{ "{:,}".format(t.daily_cap) }}</dd>

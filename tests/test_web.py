@@ -912,3 +912,45 @@ def test_approve_except_removes_only_the_checked_accounts(world, as_user, fake_a
     assert call["answer"] == "approved_except" and call["except_ids"] == tuple(shown[3:])
     assert r.status_code == 200 and f"keeping {PER_CLASS - 3} accounts" in r.text
 
+
+# ---- a template's badge says what it allows, not what will happen ---------------------------------------------------
+
+def tpl_section(html, permset):
+    for part in html.split('<section class="card tpl">')[1:]:
+        if f"<h2>{permset}</h2>" in part:
+            return part.split("</section>")[0]
+    raise AssertionError(f"no template {permset}")
+
+
+def test_an_automatic_template_says_allowed_and_when_it_still_asks(as_user, fake_apply):
+    page = as_user("alice").get("/templates").text
+    assert "Automatic on" not in page
+    t = tpl_section(page, "basic")
+    assert "Automatic allowed" in t
+    for words in ("high risk", "above", "would have broken", "fewer than 10 past cases", "sign-in history"):
+        assert words in t, words
+    assert "Automatic allowed" not in tpl_section(page, "member")      # auto off: asks first
+
+
+def test_a_template_whose_app_deprovisions_says_it_always_asks(world, as_user, fake_apply):
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_app(c, "zoom", provisioning=True)
+    page = as_user("alice").get("/templates").text
+    t = tpl_section(page, "basic")
+    assert "Automatic allowed" not in t and "Always asks" in t
+    assert "zoom" in t and "may delete the account" in t
+    assert "may delete the account" not in tpl_section(page, "member")
+    # a read-only viewer gets the same truth
+    assert "Always asks" in tpl_section(as_user("bob").get("/templates").text, "basic")
+
+
+def test_a_template_with_one_deprovisioning_app_names_it(world, as_user, fake_apply):
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_grants(c, [Grant("teams-00", "u0", "teams", "basic", "read")])
+        store.put_app(c, "zoom", provisioning=True)
+        store.put_app(c, "teams", provisioning=False)
+    t = tpl_section(as_user("alice").get("/templates").text, "basic")
+    assert "Automatic allowed" in t and "zoom" in t and "may delete the account" in t and "teams" not in t
+

@@ -37,6 +37,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from lpa import receipts, rules, store
+from lpa.decide import MIN_N
 from lpa.models import SEVERITY_ORDER, ClassKey, Replay, Template, approver_group, in_group, to_dict
 
 log = logging.getLogger("lpa.web")
@@ -179,6 +180,21 @@ def _grant_rows(c: Any, ids: list[str]) -> list[dict]:
         ev = json.loads(r["evidence"]) if r["evidence"] else {}
         rows.append(dict(r, last_used=ev.get("last_used") or "Never", window=ev.get("window_days")))
     return rows
+
+
+def template_apps(c: Any) -> tuple[dict[str, set[str]], set[str]]:
+    """For the Templates page: the apps each permission set has present grants on, and which of those apps push
+    deprovisioning, read the way ``decide`` reads it (``store.apps.provisioning``, or an Okta app never read, which
+    counts as on). Display only: ``decide`` is what routes."""
+    g = store.grants.c
+    by_permset: dict[str, set[str]] = {}
+    okta_apps: set[str] = set()
+    for permset, app, gid in c.execute(select(g.permset, g.app, g.id).where(g.present.is_(True))):
+        by_permset.setdefault(permset, set()).add(app)
+        if gid.startswith("okta:"):
+            okta_apps.add(app)
+    recorded = set(c.execute(select(store.apps.c.id)).scalars())
+    return by_permset, store.provisioning_apps(c) | (okta_apps - recorded)
 
 
 def is_approver(t: Template | None, user: str, groups: tuple[str, ...] = ()) -> bool:
@@ -482,7 +498,13 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         user = who(request)
         with eng.connect() as c:
             ts = store.all_templates(c)
-        rows = [dict(to_dict(t), can_act=is_approver(t, user, groups(request))) for t in ts]
+            apps, pushes = template_apps(c)
+        rows = []
+        for t in ts:
+            on = sorted(apps.get(t.permset, ()))
+            deprov = [a for a in on if a in pushes]
+            rows.append(dict(to_dict(t), can_act=is_approver(t, user, groups(request)), apps=on, deprov=deprov,
+                             never=bool(on) and len(deprov) == len(on), min_n=MIN_N))
         return render(request, "templates.html", rows=rows)
 
     async def save_template(request: Request) -> Response:
