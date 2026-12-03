@@ -24,8 +24,20 @@ def _today(s: str | None) -> date:
 
 def _ctx(db: str | None):
     eng = store.connect(db)
-    signer = receipts.Signer.load_or_create(os.environ.get("LPA_KEY", "lpa_key.pem"))
+    key = os.environ.get("LPA_KEY", "lpa_key.pem")
+    if not os.path.exists(key) and _has_receipts(eng):
+        # A new key here would sign the next records under a different key: the chain forks and `lpa verify` can
+        # never pass again. A key is created only for an empty record.
+        raise click.ClickException(f"no signing key at {os.path.abspath(key)}, but this database already holds signed "
+                                   "records: set LPA_KEY to the key that signed them (nothing was written)")
+    signer = receipts.Signer.load_or_create(key)
     return eng, receipts.Chain(eng, signer)
+
+
+def _has_receipts(eng) -> bool:
+    from sqlalchemy import select
+    with eng.connect() as c:
+        return c.execute(select(store.receipts.c.seq).limit(1)).first() is not None
 
 
 def _adapter(eng, which: str):
@@ -205,13 +217,20 @@ def policy_init(db, today, org, out, user, withhold):
 def propose(db, today, agent, as_user):
     """Propose removals. Without --agent, proposes every class the rules find (same tool, no model).
     With --agent, each tool call the model makes is checked against the policy and recorded first."""
+    from lpa.policy.authz import from_env
     eng, chain = _ctx(db)
+    try:
+        authz = from_env(eng)
+    except (RuntimeError, OSError, ValueError) as e:
+        hint = " (lpa policy-init writes a tuples file; export LPA_TUPLES=<that file>)" \
+            if "no policy configured" in str(e) else ""
+        raise click.ClickException(f"{e}{hint}") from None
     if agent:
         from lpa.agent import run
-        click.echo(run.run(eng, chain, user=as_user, today=_today(today)))
+        click.echo(run.run(eng, chain, user=as_user, today=_today(today), authz=authz))
         return
     from lpa.agent import tools
-    click.echo(json.dumps(tools.propose_all(eng, chain, user=as_user, today=_today(today))))
+    click.echo(json.dumps(tools.propose_all(eng, chain, user=as_user, today=_today(today), authz=authz)))
 
 
 def _fresh_adapter(eng, org):
