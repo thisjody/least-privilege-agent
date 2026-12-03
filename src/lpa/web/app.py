@@ -385,7 +385,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             # The boxes start checked, and an unchecked account is meant to keep its access: "Approve all" sent with
             # one unchecked (an account shown and not kept, or keep fields short of the card) is refused, not applied.
             keep = set(fields(form, "keep"))
-            seen = set(shown) or (set(in_class) if keep else set())
+            seen = (set(shown) or (set(in_class) if keep else set())) & set(in_class)
             if seen - keep:
                 raise HTTPException(400, "Some accounts are unchecked, and Approve all would remove them too. Nothing "
                                          "was changed. To keep them, show all accounts and use Approve checked only.")
