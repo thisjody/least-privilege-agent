@@ -217,7 +217,10 @@ back and that template switched to asking first.
   answer failed (`66ef1d9`; the two `signed_in` tests were red on `6ae188a`); a template stored with a `HIGH` ceiling
   showed as Low on the form, so saving another field would lower it (now shown as Medium, which acts the same,
   `b486df4`); and an account removed automatically after the card was shown, left unchecked, refused Approve all
-  (`fd0e09a`). The security scan of this round is not recorded here.
+  (`fd0e09a`). A security scan of the changes `4cc224a..a4c662e` (claude-security, scan changes, medium; verified,
+  3 of 3 researchers returned) found nothing. A blind review of the same diff found nothing blocking: the new guards
+  hold and old records verify (`signed_in` sits inside the signed data); its one medium, which predates this round,
+  is a limit below (an account whose removal is in progress).
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
 - **Security scan of the changes `27fd2bd..e321f5f`** (claude-security, scan changes, medium; verified): no findings.
   A blind review of `cab52cd..e321f5f` found nothing blocking; its three lows are limits below.
@@ -338,6 +341,9 @@ back and that template switched to asking first.
 - The OAuth person check needs Okta user ids or `okta.users.read`.
 
 **Limits by design**
+- A card lists an account whose removal is already in progress (started automatically before the class became a
+  card) as keepable, but unchecking it doesn't keep it: the removal finishes, and the "keeping N" message leaves it
+  out. If it is the only account unchecked, approve-checked-only is refused with "Not done". Undo puts it back.
 - The approve record carries the signed-in user and their Okta user id (`signed_in`); undo and template-edit records
   name the signed-in user as the actor, without the Okta user id.
 - A signing key is created only for an empty record. A key file replaced by a different key isn't caught when a
