@@ -434,3 +434,12 @@ def test_the_provisioning_check_reads_the_app_from_an_escaped_class_id():
     from lpa.models import ClassKey
     cid = ClassKey("pay|roll%", "P", "unused").id()
     assert apply_mod._app(cid) == "pay|roll%"
+
+
+def test_approve_records_who_was_signed_in(w):
+    h = class_row(w.eng, C2)["evidence_hash"]
+    res = apply.approve(w.eng, w.chain, w.org, class_id=C2, approver="bob", evidence_hash=h, answer="rejected",
+                        signed_in={"user": "Bob", "sub": "00u9"})
+    assert res["ok"]
+    a = by_kind(w.chain, "approve")[-1]["body"]
+    assert a["actor"]["user"] == "bob" and a["data"]["signed_in"] == {"user": "Bob", "sub": "00u9"}

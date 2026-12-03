@@ -444,3 +444,21 @@ def test_signed_out_pages_name_no_apps(client, fake):
     r = client.get("/callback?error=access_denied&state=nope")
     assert r.status_code == 403
     assert 'class="history' not in r.text
+
+
+def test_an_answer_records_the_signed_in_person_and_okta_sub(approvers):
+    """The approve record names the person signed in to the dashboard (and their Okta user id), not only the
+    template's approver."""
+    import json
+    from sqlalchemy import insert
+    eng, cl = approvers
+    with store.tx(eng) as c:
+        c.execute(insert(store.classes), [dict(id="x|admin|unused", severity="LOW", grant_ids=json.dumps(["g1"]),
+                                               replay_k=0, replay_n=20, days_seen=365, route="card", why="test",
+                                               state="pending", evidence_hash="h1")])
+    r = cl.post("/cards/answer", data={"csrf": _csrf(cl), "class_id": "x|admin|unused", "evidence_hash": "h1",
+                                       "answer": "rejected"}, follow_redirects=False)
+    assert r.status_code == 303
+    chain = Chain(eng, Signer.generate())
+    [a] = [r["body"] for r in chain.all() if r["body"]["kind"] == "approve"]
+    assert a["data"]["signed_in"] == {"user": "alice@example.com", "sub": "00u1"}

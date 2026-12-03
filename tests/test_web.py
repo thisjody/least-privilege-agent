@@ -219,7 +219,8 @@ def test_approve_posts_the_exact_evidence_hash(world, as_user, fake_apply):
                                        "evidence_hash": shown_hash, "answer": "approved"})
     assert r.status_code == 200 and "Approved." in r.text
     assert fake_apply.calls == [("approve", dict(class_id="github|admin|unused", approver="alice",
-                                                 evidence_hash="hash-github-v1", answer="approved", except_ids=()))]
+                                                 evidence_hash="hash-github-v1", answer="approved", except_ids=(),
+                                                 signed_in={"user": "alice"}))]
     assert "<h2>github " not in r.text                  # answered, so no longer waiting
 
 
@@ -751,3 +752,70 @@ def test_an_answer_with_an_outsized_evidence_hash_is_refused(as_user, fake_apply
     r = cl.post("/cards/answer", data={"csrf": tok, "class_id": "slack|member|unused", "evidence_hash": "a" * 10_000,
                                        "answer": "rejected"}, follow_redirects=False)
     assert r.status_code == 400 and not fake_apply.calls
+
+
+# ---- "Approve all" never removes an account the approver unchecked ---------------------------------------------------
+
+def test_approve_all_with_an_unchecked_account_is_refused(as_user, fake_apply):
+    """The boxes start checked and unchecked accounts are meant to keep their access, so "Approve all" sent with a box
+    unchecked is refused rather than removing that account too."""
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved",
+                                       "shown": shown, "keep": shown[1:]}, follow_redirects=False)
+    assert r.status_code == 400 and "Approve checked only" in r.text and fake_apply.calls == []
+
+
+def test_approve_all_with_keep_fields_short_of_the_card_is_refused(as_user, fake_apply):
+    cl = as_user("alice")
+    tok = csrf_of(cl.get("/cards").text)
+    r = cl.post("/cards/answer", data={"csrf": tok, "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved",
+                                       "keep": [f"jira-{i:02d}" for i in range(PER_CLASS - 1)]}, follow_redirects=False)
+    assert r.status_code == 400 and fake_apply.calls == []
+
+
+def test_approve_all_with_every_box_checked_goes_ahead(as_user, fake_apply):
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "jira")                  # a sample: 8 of 12 shown, all checked
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved",
+                                       "shown": shown, "keep": shown})
+    assert r.status_code == 200 and "Approved." in r.text and fake_apply.calls[0][1]["answer"] == "approved"
+
+
+def test_approve_all_says_it_covers_accounts_not_shown(as_user, fake_apply):
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards").text, "jira")
+    button = re.search(r'value="approved" class="primary">([^<]+)<', card).group(1)
+    assert f"Approve all {PER_CLASS}" in button and f"{PER_CLASS - 8} not shown" in button
+    full = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    assert "checked or not" in full and "not shown" not in full
+
+
+# ---- the signed-in person is on the approve record --------------------------------------------------------------------
+
+def test_an_answer_records_the_signed_in_person(world, as_user, fake_apply):
+    cl = as_user("alice")
+    tok = csrf_of(cl.get("/cards").text)
+    cl.post("/cards/answer", data={"csrf": tok, "class_id": "slack|member|unused", "evidence_hash": "hash-slack-v1",
+                                   "answer": "rejected"})
+    assert fake_apply.calls[0][1]["signed_in"] == {"user": "alice"}
+
+
+# ---- a template's ceiling is LOW or MED, as in the CLI ----------------------------------------------------------------
+
+def test_a_template_ceiling_of_high_is_refused(world, as_user, fake_apply):
+    eng, chain = world
+    cl = as_user("alice")
+    page = cl.get("/templates").text
+    assert 'value="HIGH"' not in page
+    before = chain.count()
+    r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "alice",
+                                         "auto": "on", "threshold": "1", "ceiling": "HIGH", "daily_cap": "5"})
+    assert "Not saved" in r.text and chain.count() == before
+    with eng.connect() as c:
+        assert store.get_template(c, "admin").ceiling == "LOW"
