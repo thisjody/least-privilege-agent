@@ -287,7 +287,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         request.session["groups"] = list(member_of[:MAX_GROUPS])
         return form
 
-    def signed_in(request: Request, user: str) -> dict[str, str]:
+    def who_signed_in(request: Request, user: str) -> dict[str, str]:
         """Who is signed in, for the record: the dashboard's user, and their Okta user id when Okta signed them in."""
         sub = None if dev_user else request.session.get("sub")
         return {"user": user, **({"sub": sub} if isinstance(sub, str) and sub else {})}
@@ -402,7 +402,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         try:
             await one_change(apply.approve, eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
                              evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids,
-                             signed_in=signed_in(request, user), **extra)
+                             signed_in=who_signed_in(request, user), **extra)
         except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
             log.exception("approve failed for %s", cid)
             failed = True
