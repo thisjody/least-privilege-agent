@@ -65,7 +65,7 @@ _READ_ONLY_FEATURES = frozenset({"IMPORT_NEW_USERS", "IMPORT_PROFILE_UPDATES", "
 
 
 # The fewest scopes: okta.apps.manage (assign/unassign app users; it also covers reading apps and app users, and the
-# people embedded in those pages, checked live 11/28 and 12/1), okta.logs.read (the System Log), and okta.users.read
+# people embedded in those pages, checked live against an Okta org), okta.logs.read (the System Log), and okta.users.read
 # (the gate's person check looks a login up to its Okta id; import reads a person on their own only as a fallback). The service app's admin role limits which apps it may change.
 SCOPES = ("okta.apps.manage", "okta.logs.read", "okta.users.read")
 

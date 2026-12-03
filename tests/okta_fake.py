@@ -1,4 +1,4 @@
-"""Faithful fake of the parts of the Okta Management API the okta adapter uses (ported from ok2, cut to app
+"""Faithful fake of the parts of the Okta Management API the okta adapter uses (app
 assignments, users and the System Log). Mount it on a ``requests.Session`` for the fake org's base URL.
 
 Modelled, because the real service does it and a client must survive it:
@@ -25,7 +25,7 @@ Modelled, because the real service does it and a client must survive it:
 - App users carry ``scope`` (USER direct, GROUP through a group) and ``created``. Listing them with
   ``expand=user`` embeds each one's user object in ``_embedded.user``, needing only ``okta.apps.read``
   (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/applicationusers/other/listapplicationusers;
-  checked live 12/1: the embedded user equals ``GET /api/v1/users/{id}``'s, and comes without ``okta.users.read``).
+  checked live against an Okta org: the embedded user equals ``GET /api/v1/users/{id}``'s, and comes without ``okta.users.read``).
 - App user credentials and externalId
   (https://developer.okta.com/docs/api/openapi/okta-management/management/tags/applicationusers/other/assignusertoapplication):
   the assign body takes ``id``, ``scope``, ``credentials`` and ``profile``; every other field (``externalId``,

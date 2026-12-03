@@ -198,7 +198,8 @@ class OktaPeople:
     One GET of the app user (``/api/v1/apps/{app}/users/{user}``; a 404 naming the AppUser is a no). A login (an
     email) is first looked up to its Okta id. Both requests share one time budget, with no retries and no waiting on a
     rate limit: anything but a clear yes or no raises, and the gate denies. Its own small client rather than
-    OktaAdapter's, because the adapter's retries and rate-limit waits (seconds to minutes) can't fit a 5 s hook.
+    OktaAdapter's, because the adapter's retries and rate-limit waits (seconds to minutes) can't fit the check's 2 s
+    budget.
     """
 
     def __init__(self, org_url: str, token: str | None = None, *, auth: Callable[[], dict[str, str]] | None = None,

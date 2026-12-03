@@ -1,4 +1,4 @@
-"""The agent's tools as plain functions, through the gate, on the real store. rules.candidates is part D's, so it is
+"""The agent's tools as plain functions, through the gate, on the real store. rules.candidates is the real one, so it is
 monkeypatched here with a stand-in that returns fixed evidence."""
 from __future__ import annotations
 

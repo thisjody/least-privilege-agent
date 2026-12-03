@@ -1,4 +1,4 @@
-"""flaws.cloud CloudTrail -> users, grants and usage. Slimmed from the ok2 importer (same mapping rules).
+"""flaws.cloud CloudTrail -> users, grants and usage.
 
 Input: every ``*.json.gz`` under ``raw_dir`` (recursive, sorted), each a gzipped ``{"Records": [...]}`` chunk.
 - **Kept:** records with no ``errorCode`` whose ``userIdentity.type`` is IAMUser, AssumedRole or Root. The rest

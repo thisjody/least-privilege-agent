@@ -1,4 +1,4 @@
-"""#LPA6: a class whose app pushes deprovisioning (Okta provisioning on) never goes automatically.
+"""A class whose app pushes deprovisioning (Okta provisioning on) never goes automatically.
 
 Removing the assignment can delete the person's account and data in that app, and undo can't bring them back."""
 import json

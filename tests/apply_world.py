@@ -1,5 +1,5 @@
 """A small org for the apply tests: grants, two templates and five decided classes, written straight into the
-store tables (part D's decide is not needed to test apply)."""
+store tables (decide is not needed to test apply)."""
 from __future__ import annotations
 
 import json

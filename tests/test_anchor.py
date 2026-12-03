@@ -81,15 +81,15 @@ def test_gcs_is_create_only_and_a_conflict_is_refused(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(gcs))
     key = Signer.generate()
     ch = chain_of(tmp_path, "a", key, ["c1", "c2"])
-    where = anchor.write("gs://lpa-anchors/org1", anchor.head(ch), token="t", client=client)
-    assert where == "gs://lpa-anchors/org1/000000000001.json"
-    anchor.write("gs://lpa-anchors/org1", anchor.head(ch), token="t", client=client)   # same: fine
+    where = anchor.write("gs://example-anchors/org1", anchor.head(ch), token="t", client=client)
+    assert where == "gs://example-anchors/org1/000000000001.json"
+    anchor.write("gs://example-anchors/org1", anchor.head(ch), token="t", client=client)   # same: fine
     forged = chain_of(tmp_path, "b", key, ["c1", "other"])
     with pytest.raises(anchor.AnchorConflict):
-        anchor.write("gs://lpa-anchors/org1", anchor.head(forged), token="t", client=client)
+        anchor.write("gs://example-anchors/org1", anchor.head(forged), token="t", client=client)
     assert json.loads(objects["org1/000000000001.json"])["id"] == ch.all()[-1]["id"]
     with pytest.raises(RuntimeError):
-        anchor.write("gs://lpa-anchors/org1", anchor.head(ch))                       # no token: refused
+        anchor.write("gs://example-anchors/org1", anchor.head(ch))                       # no token: refused
 
 
 def test_cli_anchor_then_verify(tmp_path, monkeypatch):

@@ -186,7 +186,7 @@ def test_new_evidence_makes_a_new_decision(eng):
     assert len([r for r in chain.all() if r["body"]["kind"] == "decide"]) == 4
 
 
-# ---- fixes from the desk review: each of these failed on b80b991 -----------------------------------------------
+# ---- fixes from a review: each of these failed on b80b991 -----------------------------------------------------
 
 def run_at(eng, chain, today):
     with store.tx(eng) as c:

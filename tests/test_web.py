@@ -64,7 +64,7 @@ def world(tmp_path):
 
 @pytest.fixture
 def fake_apply(monkeypatch):
-    """Stands in for part A's lpa.apply with the exact DESIGN signatures. Like the real one, approve only takes
+    """Stands in for lpa.apply with the exact DESIGN signatures. Like the real one, approve only takes
     effect when the evidence hash matches the class row's current hash."""
     mod = types.ModuleType("lpa.apply")
     mod.calls = []

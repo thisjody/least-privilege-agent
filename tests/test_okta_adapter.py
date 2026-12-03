@@ -492,7 +492,7 @@ def test_oauth_secrets_not_in_repr_and_from_env_prefers_oauth(tmp_path):
         OktaAdapter(BASE, "t", service_app=ServiceApp(CLIENT, pem(key)))   # one credential, not two
 
 
-# ---- the person check's 2 s budget across a token refresh (VERIFICATION caveat 16) -------------------------------
+# ---- the person check's 2 s budget across a token refresh (a limit VERIFICATION once listed) ----------------------
 def person_check(a: OktaAdapter, used: list):
     """OktaPeople on the adapter's tokens; the API side is a mock that is assigned whoever asks with a live token."""
     import httpx

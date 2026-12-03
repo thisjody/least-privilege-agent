@@ -151,7 +151,7 @@ def test_usage_from_the_log_joins_and_the_rules_see_each_reason(eng, chain):
     #                                                00u7 holds A1 only through a group, so it is never proposed
 
 
-# ---- requests per import (VERIFICATION caveat 15) ----------------------------------------------------------------
+# ---- requests per import (a limit VERIFICATION once listed) -------------------------------------------------------
 
 def without_embedded_user(fake, uid):
     """Okta always embeds the user it was asked to; this strips one, to drive the importer's fallback."""
