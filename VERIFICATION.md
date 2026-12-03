@@ -9,7 +9,12 @@ path out, `7ecadda`, a later fix round (the undo message, a group in the test or
 ## The suite
 
 From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`.
-@@SUITE@@
+On `af46ae2` (this round's code, after the outside review's fixes and the review of those fixes): **414 passed,
+8 skipped** with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran in
+full (3 passed); **412 passed, 10 skipped** without a Postgres, where its 2 tests that need a server skip ("no
+Postgres: set LPA_TEST_PG_URL or LPA_PG_BIN"). Without the postgres extra those 2 skip with "Postgres tests need the
+postgres extra (psycopg)" instead (that run wasn't made on `af46ae2`); its third test checks the emitted `ALTER` and
+needs neither.
 On `57f6682` (before the outside review below): 399 passed, 8 skipped, with a Postgres at hand. On `3dc40ca`: 340
 passed, 7 skipped. (Before the hosted-gateway path came out the suite had 391 tests: 77 tests covered only that path,
 and the 2 of them that checked what the runner still does were rewritten without it.) The other skips are the live
