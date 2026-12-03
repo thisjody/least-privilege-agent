@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The two-minute demo on the synthetic org, from nothing. Leaves the dashboard running on http://127.0.0.1:8000.
-#   scripts/demo.sh [workdir]                     (default ./demo; removed and recreated)
+#   scripts/demo.sh [workdir]                     (default ./demo; removed and recreated, only if a previous demo
+#                                                  made it or it is empty)
 #   scripts/demo.sh --serve-as USER [workdir]     reopen an existing demo's dashboard as USER (an approver)
 # Uses the local fake org. Nothing leaves this machine unless you set OKTA_* and pass --org okta yourself.
 set -euo pipefail
@@ -15,7 +16,18 @@ if [ -n "$serve_as" ]; then
   echo "== dashboard as $serve_as (Ctrl-C to stop)"
   LPA_DEV_USER=$serve_as exec uv run --project "$here" lpa serve --today "$today"
 fi
-rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"
+# The workdir is removed and recreated, so only one a previous demo made (it holds .lpa-demo) or an empty one.
+marker=.lpa-demo
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    echo "$dir exists and is not a demo directory; pick another workdir" >&2; exit 1
+  fi
+  if [ ! -f "$dir/$marker" ] && [ -n "$(ls -A "$dir")" ]; then
+    echo "$dir is not empty and a previous demo didn't make it (no $marker), so it is left alone; pick another workdir" >&2
+    exit 1
+  fi
+fi
+rm -rf "$dir"; mkdir -p "$dir"; touch "$dir/$marker"; cd "$dir"
 export LPA_DB="sqlite:///$PWD/lpa.db" LPA_KEY="$PWD/lpa_key.pem" LPA_TUPLES="$PWD/policy.tuples"
 lpa=(uv run --project "$here" lpa)
 
