@@ -12,6 +12,8 @@
   {% if t.auto and not t.never %}<p class="small">Allowed is not the same as automatic: a group of removals still comes as a card when it is high risk or its risk is above this template's highest ({{ {"LOW": "Low", "MED": "Medium", "HIGH": "Medium"}[t.ceiling] }}), more than {{ '%g' % (t.threshold * 100) }}% of past cases would have broken, there are fewer than {{ t.min_n }} past cases to check, or the app's sign-in history doesn't reach today.</p>{% endif %}
   {% if t.can_act %}
   <form method="post" action="/templates/save" class="grid">
+    {# Enter in a field submits through the first enabled submit button: this one saves nothing. Only Save saves. #}
+    <button type="submit" name="do" value="none" class="visually-hidden" tabindex="-1" aria-hidden="true"></button>
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="permset" value="{{ t.permset }}">
     <label>Approver<input name="approver" value="{{ t.approver }}" required></label>
@@ -21,7 +23,7 @@
       <select name="ceiling">{% for v, l in [("LOW", "Low"), ("MED", "Medium")] %}<option value="{{ v }}"{% if t.ceiling == v or (v == "MED" and t.ceiling == "HIGH") %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
     </label>
     <label>Daily limit (accounts)<input name="daily_cap" type="number" min="0" step="1" value="{{ t.daily_cap }}"></label>
-    <div class="actions"><button type="submit" class="primary">Save</button></div>
+    <div class="actions"><button type="submit" name="do" value="save" class="primary">Save</button></div>
   </form>
   {% else %}
   <dl class="facts">

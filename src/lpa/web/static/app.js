@@ -20,3 +20,9 @@ document.addEventListener("change", function (e) {
 window.addEventListener("pageshow", function () {
   document.querySelectorAll("form").forEach(recount);
 });
+
+// Enter in a form submits it through its first submit button, the no-op one (value "none"): stop that here, so the
+// page and its boxes stay as they are. Without scripts the server answers it with "Nothing was changed".
+document.addEventListener("submit", function (e) {
+  if (e.submitter && e.submitter.value === "none") e.preventDefault();
+});

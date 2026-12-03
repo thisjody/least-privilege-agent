@@ -20,9 +20,10 @@
   {% if c.provisioning %}<p class="warn" role="alert"><strong>Warning:</strong> {{ c.warning or "Removing this may delete the account in the app; undo can't restore its data." }}</p>{% endif %}
 
   {% if c.can_act %}<form method="post" action="/cards/answer">
-    {# Enter submits a form through its first submit button. This one is disabled and carries no answer, so an
-       implicit submission sends nothing: only a click on a labelled button answers a card. #}
-    <button type="submit" disabled hidden aria-hidden="true" tabindex="-1"></button>
+    {# Enter submits a form through its first enabled submit button (Chromium skips a disabled one). This one is
+       that button: out of sight and out of the tab order, it sends answer=none, which changes nothing (app.js stops
+       it in the page; without scripts the server sends the page back). Only a click on a labelled button answers. #}
+    <button type="submit" name="answer" value="none" class="visually-hidden" tabindex="-1" aria-hidden="true"></button>
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="class_id" value="{{ c.id }}">
     <input type="hidden" name="evidence_hash" value="{{ c.evidence_hash }}">{% endif %}
@@ -50,7 +51,7 @@
          the counts in step with the boxes, and the server counts the boxes actually sent #}
       {% if not c.more %}<button type="submit" name="answer" value="approved_except" data-total="{{ n }}">Remove {{ "{:,}".format(n) }} checked, keep 0</button>{% endif %}
       <button type="submit" name="answer" value="rejected" class="quiet">Reject: keep all {{ "{:,}".format(n) }}</button>
-      <span class="hint">{% if c.more %}Approve removes every account on this card, shown or not. Reject keeps them all. To keep some and remove others, show all first.{% else %}Checked accounts are removed; unchecked ones keep their access. "Remove all" removes every account, checked or not, and is refused if any box is unchecked. Reject keeps them all.{% endif %}</span>
+      <span class="hint">{% if c.more %}"Approve: remove all" removes every account on this card, shown or not. Reject keeps them all. To keep some and remove others, show all first.{% else %}Checked accounts are removed; unchecked ones keep their access. "Approve: remove all" removes every account, checked or not, and is refused if any box is unchecked. Reject keeps them all.{% endif %}</span>
     </div>
   </form>
     {% else %}

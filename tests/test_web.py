@@ -765,7 +765,7 @@ def test_approve_all_with_an_unchecked_account_is_refused(as_user, fake_apply):
     r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
                                        "evidence_hash": "hash-jira-v1", "answer": "approved",
                                        "shown": shown, "keep": shown[1:]}, follow_redirects=False)
-    assert r.status_code == 400 and "Remove checked" in r.text and fake_apply.calls == []
+    assert r.status_code == 400 and "Remove N checked" in r.text and fake_apply.calls == []
 
 
 def test_approve_all_with_keep_fields_short_of_the_card_is_refused(as_user, fake_apply):
@@ -856,18 +856,92 @@ def buttons(form_html):
             for attrs, text in re.findall(r"<button([^>]*)>(.*?)</button>", form_html, re.S)]
 
 
+def default_button(form_html):
+    """The button a browser clicks when Enter submits the form: its first submit button. Chromium skips a disabled
+    one and takes the next, so the first must be enabled and must itself be the no-op."""
+    attrs, _ = buttons(form_html)[0]
+    assert 'type="submit"' in attrs and "disabled" not in attrs and " hidden" not in attrs
+    assert 'tabindex="-1"' in attrs and 'aria-hidden="true"' in attrs and "visually-hidden" in attrs
+    return attrs
+
+
 @pytest.mark.parametrize("show_all", [False, True])
 def test_enter_never_submits_an_answer(as_user, fake_apply, show_all):
     """Pressing Enter in a form submits it through its first submit button (the "default button"). The first one in
-    the answer form is disabled and carries no answer, so an implicit submission sends nothing: no key and no default
-    can approve or reject a card."""
+    every answer form is enabled, out of sight and out of the tab order, and sends answer=none, which the server
+    treats as nothing: no key and no default can approve or reject a card."""
+    cl = as_user("alice")
+    page = cl.get("/cards", params={"all": "jira|write|inactive_user"} if show_all else None).text
+    forms = page.split('<form method="post" action="/cards/answer">')[1:]
+    assert len(forms) == 3                                            # alice's three cards
+    for f in forms:
+        attrs = default_button(f.split("</form>")[0])
+        assert 'name="answer" value="none"' in attrs
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_the_default_button_changes_nothing(world, as_user, fake_apply, show_all):
+    """What Enter sends (answer=none, with the boxes as they stand) records nothing and changes nothing."""
+    eng, chain = world
     cl = as_user("alice")
     card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"} if show_all else None).text, "jira")
-    form = card.split('<form method="post" action="/cards/answer">')[1].split("</form>")[0]
-    first_attrs, _ = buttons(form)[0]
-    assert 'type="submit"' in first_attrs and "disabled" in first_attrs and "name=" not in first_attrs
-    answers = [a for a, _ in buttons(form) if 'name="answer"' in a]
-    assert answers and all("disabled" not in a for a in answers)
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    before = chain.count()
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "none", "shown": shown,
+                                       "keep": shown}, follow_redirects=False)
+    assert r.status_code == 303 and fake_apply.calls == [] and chain.count() == before
+    assert class_row(eng, "jira|write|inactive_user")["state"] == "pending"
+    assert "Nothing was changed" in cl.get(r.headers["location"]).text
+
+
+def test_a_template_form_has_a_no_op_default_and_it_saves_nothing(world, as_user, fake_apply):
+    """Enter in a template's fields would save through the form's first submit button; that button saves nothing."""
+    eng, chain = world
+    cl = as_user("alice")
+    page = cl.get("/templates").text
+    forms = page.split('<form method="post" action="/templates/save" class="grid">')[1:]
+    assert forms
+    for f in forms:
+        assert 'name="do" value="none"' in default_button(f.split("</form>")[0])
+    before = chain.count()
+    with eng.connect() as c:
+        old = store.get_template(c, "admin")
+    r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "carol", "auto": "on",
+                                         "threshold": "50", "ceiling": "MED", "daily_cap": "9", "do": "none"})
+    assert "Not saved" in r.text and chain.count() == before
+    with eng.connect() as c:
+        assert store.get_template(c, "admin") == old
+
+
+def test_undo_and_sign_out_forms_have_nothing_enter_could_submit_from(world, as_user, fake_apply):
+    """An undo or sign-out form holds hidden fields and its one button, so only that button (clicked, or Enter on it)
+    submits it."""
+    cl = as_user("alice")
+    for page, action in (("/applied", "/applied/undo"),):
+        html = cl.get(page).text
+        forms = html.split(f'action="{action}"')[1:]
+        assert forms
+        for f in forms:
+            f = f.split("</form>")[0]
+            assert all('type="hidden"' in i for i in re.findall(r"<input[^>]*>", f))
+            assert not re.search(r"<(select|textarea)", f) and len(buttons(f)) == 1
+    base = (__import__("pathlib").Path(__import__("lpa.web.app", fromlist=["x"]).__file__).parent
+            / "templates" / "base.html").read_text()
+    out = base.split('action="/logout"')[1].split("</form>")[0]
+    assert all('type="hidden"' in i for i in re.findall(r"<input[^>]*>", out)) and len(buttons(out)) == 1
+
+
+def test_refusal_and_hint_name_the_buttons_as_they_read(as_user, fake_apply):
+    cl = as_user("alice")
+    full = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    hint = re.search(r'<span class="hint">(.*?)</span>', full, re.S).group(1)
+    assert "Approve: remove all" in hint and "Remove all" not in hint.replace("Approve: remove all", "")
+    shown = re.findall(r'name="shown" value="([^"]+)"', full)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(full), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved",
+                                       "shown": shown, "keep": shown[1:]}, follow_redirects=False)
+    assert r.status_code == 400 and "Approve: remove all" in r.text and "Remove N checked" in r.text
 
 
 def test_a_form_sent_without_an_answer_changes_nothing(world, as_user, fake_apply):
@@ -885,12 +959,13 @@ def test_a_form_sent_without_an_answer_changes_nothing(world, as_user, fake_appl
 def test_answer_buttons_say_what_is_removed_and_what_is_kept(as_user, fake_apply):
     cl = as_user("alice")
     sample = dict((re.search(r'value="(\w+)"', a).group(1), t)
-                  for a, t in buttons(card_html(cl.get("/cards").text, "jira")) if 'name="answer"' in a)
+                  for a, t in buttons(card_html(cl.get("/cards").text, "jira"))
+                  if 'name="answer"' in a and 'value="none"' not in a)
     assert sample == {"approved": f"Approve: remove all {PER_CLASS}, including {PER_CLASS - 8} not shown",
                       "rejected": f"Reject: keep all {PER_CLASS}"}
     full_card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
     full = dict((re.search(r'value="(\w+)"', a).group(1), (a, t)) for a, t in buttons(full_card)
-                if 'name="answer"' in a)
+                if 'name="answer"' in a and 'value="none"' not in a)
     assert full["approved"][1] == f"Approve: remove all {PER_CLASS}"
     # every box starts checked (checked = remove), so the page as served removes all and keeps none
     assert full["approved_except"][1] == f"Remove {PER_CLASS} checked, keep 0"

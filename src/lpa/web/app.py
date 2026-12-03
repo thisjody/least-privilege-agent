@@ -52,6 +52,7 @@ FORM_LIMIT = 16 * 1024 * 1024  # bytes: the largest form body read (a card answe
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
 CLOCK_SKEW = 60       # seconds a sign-in time may be ahead of this server's clock (after a small step back)
 ANSWERS = ("approved", "approved_except", "rejected")
+NO_ANSWER = "none"    # what a form's hidden default button sends when Enter submits it: never a change
 RISK = {"HIGH": "High risk", "MED": "Medium risk", "LOW": "Low risk"}
 REASON = {"unused": "haven't used it in {w} days",
           "inactive_user": "belong to people who are no longer active",
@@ -375,6 +376,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         user = who(request)
         form = await confirmed(request)
         cid, ans = field(form, "class_id"), field(form, "answer")
+        if ans == NO_ANSWER:   # Enter in the form (its default button): nothing is answered, nothing recorded
+            flash(request, "Nothing was changed. To answer a card, press one of its buttons.", "warn")
+            return back("/cards")
         if ans not in ANSWERS:
             raise HTTPException(400, "Unknown answer.")
         ev = field(form, "evidence_hash")
@@ -403,8 +407,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             keep = set(fields(form, "keep"))
             seen = (set(shown) or (set(in_class) if keep else set())) & set(in_class)
             if seen - keep:
-                raise HTTPException(400, "Some accounts are unchecked, and Remove all would remove them too. Nothing "
-                                         "was changed. To keep them, show all accounts and use Remove checked.")
+                raise HTTPException(400, 'Some accounts are unchecked, and "Approve: remove all" would remove them '
+                                         'too. Nothing was changed. To keep them, show all accounts and use '
+                                         '"Remove N checked, keep M".')
         if ans == "approved_except":
             if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
                 raise HTTPException(400, "Show all accounts before approving only the checked ones.")
@@ -510,6 +515,9 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
     async def save_template(request: Request) -> Response:
         user = who(request)
         form = await confirmed(request)
+        if field(form, "do") == NO_ANSWER:   # Enter in a field (the form's default button): nothing is saved
+            flash(request, "Not saved. To save a template, press Save.", "warn")
+            return back("/templates")
         permset = field(form, "permset")
         try:
             pct = float(field(form, "threshold"))
