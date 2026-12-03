@@ -5,7 +5,7 @@ fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (af
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
 path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
 `3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it). The latest code is
-`af46ae2`, then `8025039` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
+`af46ae2`, then `6163a7e` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
 other commits after it change only these docs and `.gitignore`.
 
 ## The suite
@@ -328,29 +328,58 @@ back and that template switched to asking first.
 - **Taking the hosted-gateway path out.** An earlier version ran the agent's tool calls through a hosted gateway
   (Arcade); that path was taken out, which only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
   run; not a new scan or blind review.
-- **The owner's walk of the demo dashboard as an approver (12/3)**, fixed on `fix/walk` (code `8025039`), each with
-  a failing test first in `tests/test_web.py` (red on `c27c320`'s code, green after):
-  - a card's Reject button came first in the form, so Enter answered "rejected", and with "Show all" open and some
-    boxes checked, "Reject" read as "reject the checked ones" (the owner checked 3 to remove and the whole card was
-    rejected). The form's first submit button is now disabled and unnamed, so Enter sends nothing, and a form with no
-    answer is refused; the buttons say what happens: "Approve: remove all N", "Remove N checked, keep M" (rendered
-    for the boxes as served, kept in step by `app.js`; the server still counts the boxes sent) and "Reject: keep all
-    N". The server's guards on Approve all are unchanged (`test_enter_never_submits_an_answer`,
-    `test_a_form_sent_without_an_answer_changes_nothing`, `test_answer_buttons_say_what_is_removed_and_what_is_kept`,
-    `test_approve_except_removes_only_the_checked_accounts`);
-  - the Templates page said "Automatic on" for templates whose removals never go automatically in practice. It now
-    says "Automatic allowed" and lists the conditions `decide.route` enforces that still make a card; a template
-    whose apps push deprovisioning names them, and says "Always asks" when every one does
-    (`test_an_automatic_template_says_allowed_and_when_it_still_asks`,
-    `test_a_template_whose_app_deprovisions_says_it_always_asks`, `test_a_template_with_one_deprovisioning_app_names_it`);
-  - the Record page didn't show how entries link. Each row now shows its id and the id it follows (12 hex, the full
-    value on hover) (`test_the_record_shows_each_entry_and_the_one_it_follows`).
+- **The owner's walk of the demo dashboard as an approver (12/3)**, fixed on `fix/walk` (code `6163a7e`). Each fix
+  has a failing test first in `tests/test_web.py`; the tests named "red" failed on the unfixed code and pass now,
+  and the ones named "guard" passed on the old code too and hold the server behaviour that must not change:
+  - **Enter approved a whole card.** On `c27c320` a card form's first submit button was "Approve all"
+    (`answer=approved`), so Enter on a checkbox submitted through it: in Chromium, Enter on an account box (default
+    view, and with "Show all" open) approved the whole card and removed everyone on it (the browser check below).
+    The server's Approve-all guard caught it only when a box was unchecked. A first try at the fix, a disabled
+    hidden first button, was wrong: Chromium skips a disabled button and took Approve anyway (a real-browser run on
+    `dcccefc` showed it). Now the form's first submit button is enabled, out of sight (`visually-hidden`) and out of
+    the tab order (`tabindex="-1"`, `aria-hidden`), and sends `answer=none`: `app.js` stops that submit in the page,
+    and without scripts the server sends the page back with "Nothing was changed", recording nothing. Red:
+    `test_enter_never_submits_an_answer` (both views), `test_the_default_button_changes_nothing` (both views).
+    Guard: `test_a_form_sent_without_an_answer_changes_nothing`.
+  - **Labels.** Separately, the owner clicked Reject on the tax-prep card meaning "reject the 3 I checked", and the
+    whole card was rejected. The buttons now say what happens: "Approve: remove all N" (", including M not shown"
+    on a sample), "Remove N checked, keep M" (rendered for the boxes as served, kept in step by `app.js`; the server
+    counts the boxes sent) and "Reject: keep all N"; the hint and the Approve-all refusal name the buttons as they
+    read. Red: `test_answer_buttons_say_what_is_removed_and_what_is_kept`,
+    `test_refusal_and_hint_name_the_buttons_as_they_read`. Guard: `test_approve_except_removes_only_the_checked_accounts`.
+  - **The other forms.** A template form has text fields, so on `c27c320` Enter in one saved the template through
+    Save (the browser check below saved and signed a `template_edit`). Each template form now starts with the same
+    no-op default (`do=none`, "Not saved. To save a template, press Save."). Red:
+    `test_a_template_form_has_a_no_op_default_and_it_saves_nothing`. The undo and sign-out forms hold only hidden
+    fields and their one button, so nothing but that button submits them. Guard:
+    `test_undo_and_sign_out_forms_have_nothing_enter_could_submit_from`.
+  - **Templates badge.** The Templates page said "Automatic on" for templates whose removals never go automatically
+    in practice. It now says "Automatic allowed" and lists the conditions `decide.route` enforces that still make a
+    card; a template whose apps push deprovisioning names them, and says "Always asks" when every one does. Red:
+    `test_an_automatic_template_says_allowed_and_when_it_still_asks`,
+    `test_a_template_whose_app_deprovisions_says_it_always_asks`, `test_a_template_with_one_deprovisioning_app_names_it`.
+  - **Record.** The Record page didn't show how entries link. Each row now shows its id and the id it follows (12
+    hex, the full value on hover). Red: `test_the_record_shows_each_entry_and_the_one_it_follows`.
 
-  Full suite on `8025039`, on a Linux box without a Postgres: **421 passed, 10 skipped** (412 + the 9 new tests). Not
-  run on these fixes: a browser. Enter not answering rests on the HTML rule that a disabled default button blocks
-  implicit submission (the markup is tested, and the server refuses a form with no answer either way); the live
-  recount in `app.js` was not run in a browser, and without scripts the "Remove N checked, keep M" counts stay as
-  served. No blind review or security scan ran on this diff yet.
+  **Browser check** (12/3, headless Chromium through Playwright 1.65.2, on the lid Linux box, against fresh demos of
+  `6163a7e` and `c27c320` cloned from a bundle; dev user `finance.lead`, the tax-prep card of 144 accounts; each
+  scenario on a restored copy of the demo database, with the signed record exported and `lpa verify`'d after each):
+  - `6163a7e`, JS on: Enter on an account box (default view, and "Show all"), on the select-all box (both views) and
+    on the "Show all" link sent no answer and added no record. A Tab walk over all 144 boxes never reached the
+    hidden button.
+  - `6163a7e`, JS off: Enter on an account box (default view; "Show all" with all boxes checked; "Show all" with 3
+    unchecked) posted `answer=none`, added no record, and showed "Nothing was changed".
+  - `6163a7e`, template form: Enter in the threshold field (changed to 50) saved nothing, with JS on (no request)
+    and off ("Not saved"); clicking Save still saved and signed one `template_edit`.
+  - `6163a7e`: with "Show all", select-all unchecked and 3 boxes checked, the button read "Remove 3 checked, keep
+    141"; clicking it recorded one `approve` (`approved_except`) and removed exactly those 3.
+  - `c27c320`, for comparison: Enter on an account box posted `answer=approved` and removed the whole card (116 done
+    in the default view, 141 with "Show all", by the export taken right after); Enter in a template field saved it.
+  - Every export verified ("all signed, chain intact").
+
+  Full suite on `6163a7e`, on a Linux box without a Postgres: **426 passed, 10 skipped** (412 + 14 new tests). Not
+  run on these fixes: other browsers (Firefox, Safari), and a screen reader. No blind review or security scan has
+  run on this diff yet.
 
 - **The diff of `7ecadda`'s round** (the undo message and the fixture group) had one independent review. It found that an
   older held record could make the message say "restored" while the access was gone and the org wasn't answering;
