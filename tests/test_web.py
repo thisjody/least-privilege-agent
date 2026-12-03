@@ -65,13 +65,16 @@ def world(tmp_path):
 @pytest.fixture
 def fake_apply(monkeypatch):
     """Stands in for lpa.apply with the exact DESIGN signatures. Like the real one, approve only takes
-    effect when the evidence hash matches the class row's current hash."""
+    effect when the evidence hash matches the class row's current hash, and refuses approve-except without an
+    account to keep (or any other answer with one)."""
     mod = types.ModuleType("lpa.apply")
     mod.calls = []
 
     def approve(eng, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=(), **kw):
         mod.calls.append(("approve", dict(class_id=class_id, approver=approver, evidence_hash=evidence_hash,
                                           answer=answer, except_ids=except_ids, **kw)))
+        if (answer == "approved_except") != bool(except_ids):   # apply.approve's rule: it records a denial
+            return {"ok": False, "reason": "approve-except needs at least one grant to keep"}
         with store.tx(eng) as c:
             c.execute(update(store.classes).where(store.classes.c.id == class_id,
                                                   store.classes.c.evidence_hash == evidence_hash).values(state=answer))
@@ -376,7 +379,8 @@ def test_non_approver_cannot_act(world, as_user, fake_apply):
     assert 'action="/templates/save"' not in mallory.get("/templates").text
     before = chain.count()
     r = mallory.post("/templates/save", data={"csrf": token, "permset": "admin", "approver": "mallory",
-                                              "auto": "on", "threshold": "100", "ceiling": "MED", "daily_cap": "9"})
+                                              "auto": "on", "threshold": "100", "ceiling": "MED", "daily_cap": "9",
+                                              "do": "save"})
     assert r.status_code == 403 and chain.count() == before
     with eng.connect() as c:
         assert store.get_template(c, "admin").approver == "alice"
@@ -413,7 +417,8 @@ def test_template_edit_writes_a_signed_record_with_before_and_after(world, as_us
     cl = as_user("alice")
     page = cl.get("/templates").text
     r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "carol",
-                                         "auto": "on", "threshold": "2.5", "ceiling": "MED", "daily_cap": "40"})
+                                         "auto": "on", "threshold": "2.5", "ceiling": "MED", "daily_cap": "40",
+                                         "do": "save"})
     assert r.status_code == 200 and "Saved admin" in r.text
     with eng.connect() as c:
         t = store.get_template(c, "admin")
@@ -429,7 +434,7 @@ def test_template_edit_writes_a_signed_record_with_before_and_after(world, as_us
 
     before = chain.count()                               # a bad value saves nothing and records nothing
     bad = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "write", "approver": "alice",
-                                           "threshold": "250", "ceiling": "LOW", "daily_cap": "5"})
+                                           "threshold": "250", "ceiling": "LOW", "daily_cap": "5", "do": "save"})
     assert "Not saved" in bad.text and chain.count() == before
 
 
@@ -815,7 +820,8 @@ def test_a_template_ceiling_of_high_is_refused(world, as_user, fake_apply):
     assert 'value="HIGH"' not in page
     before = chain.count()
     r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "alice",
-                                         "auto": "on", "threshold": "1", "ceiling": "HIGH", "daily_cap": "5"})
+                                         "auto": "on", "threshold": "1", "ceiling": "HIGH", "daily_cap": "5",
+                                         "do": "save"})
     assert "Not saved" in r.text and chain.count() == before
     with eng.connect() as c:
         assert store.get_template(c, "admin").ceiling == "LOW"
@@ -1049,3 +1055,69 @@ def test_the_record_shows_each_entry_and_the_one_it_follows(world, as_user, fake
             assert len(shown) == 1                                       # the first entry follows nothing
     for newer, older in zip(rows, rows[1:]):
         assert newer[1][0] == older[0][0]                                # N's prev is N-1's id
+
+
+# ---- round 3: "Remove N checked" only when it removes some and keeps some; Save only by Save ------------------------
+
+def full_jira(cl):
+    return card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+
+
+@pytest.mark.parametrize("checked,words", [("all", "Approve: remove all"), ("none", "Reject: keep all")])
+def test_remove_checked_with_all_or_none_checked_is_refused(world, as_user, fake_apply, checked, words):
+    """apply.approve refuses approve-except with nothing to keep, and with nothing removed it would record a rejection
+    as an approval. The dashboard refuses both before apply, records nothing, and names the button to use."""
+    eng, chain = world
+    cl = as_user("alice")
+    card = full_jira(cl)
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    before = chain.count()
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved_except", "shown": shown,
+                                       "keep": shown if checked == "all" else []}, follow_redirects=False)
+    assert r.status_code == 400 and words in r.text and "Nothing was changed" in r.text
+    assert fake_apply.calls == [] and chain.count() == before
+    assert class_row(eng, "jira|write|inactive_user")["state"] == "pending"
+
+
+def test_remove_checked_is_served_disabled_while_every_box_is_checked(as_user, fake_apply):
+    """As served every box is checked, so "Remove N checked, keep 0" would be refused: it starts disabled, and
+    app.js enables it only while some boxes are checked and some aren't."""
+    attrs = [a for a, _ in buttons(full_jira(as_user("alice"))) if 'value="approved_except"' in a][0]
+    assert "disabled" in attrs
+
+
+def test_a_template_save_needs_the_save_button(world, as_user, fake_apply):
+    eng, chain = world
+    cl = as_user("alice")
+    page = cl.get("/templates").text
+    with eng.connect() as c:
+        old = store.get_template(c, "admin")
+    before = chain.count()
+    for extra in ({}, {"do": "junk"}):
+        r = cl.post("/templates/save", data={"csrf": csrf_of(page), "permset": "admin", "approver": "carol",
+                                             "threshold": "5", "ceiling": "MED", "daily_cap": "9", **extra},
+                    follow_redirects=False)
+        assert r.status_code == 400, extra
+    with eng.connect() as c:
+        assert store.get_template(c, "admin") == old
+    assert chain.count() == before
+
+
+def test_read_only_facts_show_the_ceiling_that_applies(world, as_user, fake_apply):
+    """A HIGH ceiling acts as Medium (high risk never goes automatically); the read-only facts say so too."""
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "alice", auto=True, ceiling="HIGH"))
+    t = tpl_section(as_user("bob").get("/templates").text, "admin")
+    assert "<dd>Medium (High is never automatic)</dd>" in t and "<dd>High</dd>" not in t
+
+
+def test_every_answer_and_template_form_has_a_polite_live_message(as_user, fake_apply):
+    """When app.js stops an Enter, it says why in a polite live region, so Enter isn't silently ignored."""
+    cl = as_user("alice")
+    for page, action, n in (("/cards", "/cards/answer", 3), ("/templates", "/templates/save", 4)):
+        forms = cl.get(page).text.split(f'action="{action}"')[1:]
+        assert len(forms) == n, page
+        for f in forms:
+            assert re.search(r'<[^>]*data-live[^>]*aria-live="polite"', f.split("</form>")[0]), page

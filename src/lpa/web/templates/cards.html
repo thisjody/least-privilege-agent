@@ -47,10 +47,12 @@
     {% set n = c.open_ids|length %}
     <div class="actions">
       <button type="submit" name="answer" value="approved" class="primary">Approve: remove all {{ "{:,}".format(n) }}{% if c.more %}, including {{ "{:,}".format(n - c.shown|length) }} not shown{% endif %}</button>
-      {# every box starts checked (checked = remove), so as served this removes all and keeps none; app.js keeps
-         the counts in step with the boxes, and the server counts the boxes actually sent #}
-      {% if not c.more %}<button type="submit" name="answer" value="approved_except" data-total="{{ n }}">Remove {{ "{:,}".format(n) }} checked, keep 0</button>{% endif %}
+      {# every box starts checked (checked = remove), so as served this would remove all and keep none, which the
+         server refuses: it starts disabled. app.js keeps the counts in step with the boxes and enables it only while
+         some are checked and some aren't; the server counts the boxes actually sent #}
+      {% if not c.more %}<button type="submit" name="answer" value="approved_except" data-total="{{ n }}" disabled>Remove {{ "{:,}".format(n) }} checked, keep 0</button>{% endif %}
       <button type="submit" name="answer" value="rejected" class="quiet">Reject: keep all {{ "{:,}".format(n) }}</button>
+      <span class="hint" data-live="Nothing was answered. Press one of the buttons to answer this card." aria-live="polite"></span>
       <span class="hint">{% if c.more %}"Approve: remove all" removes every account on this card, shown or not. Reject keeps them all. To keep some and remove others, show all first.{% else %}Checked accounts are removed; unchecked ones keep their access. "Approve: remove all" removes every account, checked or not, and is refused if any box is unchecked. Reject keeps them all.{% endif %}</span>
     </div>
   </form>

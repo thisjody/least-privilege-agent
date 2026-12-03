@@ -415,6 +415,14 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
                 raise HTTPException(400, "Show all accounts before approving only the checked ones.")
             keep = set(fields(form, "keep"))
             except_ids = tuple(g for g in in_class if g not in keep)
+            # apply.approve refuses approve-except with nothing kept, and with nothing removed it would be a rejection
+            # recorded as an approval: both are refused here, before apply, so nothing is recorded
+            if not except_ids:
+                raise HTTPException(400, 'Every account is checked, so nothing would be kept. Nothing was changed. '
+                                         'To remove them all, use "Approve: remove all".')
+            if len(except_ids) == len(in_class):
+                raise HTTPException(400, 'Nothing is checked, so nothing would be removed. Nothing was changed. To '
+                                         'keep every account, use "Reject: keep all".')
         apply = importlib.import_module("lpa.apply")
         failed = False
         # A named approver: the template's own spelling, which apply compares exactly. A group: the person, and the
@@ -518,6 +526,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         if field(form, "do") == NO_ANSWER:   # Enter in a field (the form's default button): nothing is saved
             flash(request, "Not saved. To save a template, press Save.", "warn")
             return back("/templates")
+        if field(form, "do") != "save":      # only the Save button saves
+            raise HTTPException(400, "Not saved: this form wasn't sent by its Save button.")
         permset = field(form, "permset")
         try:
             pct = float(field(form, "threshold"))

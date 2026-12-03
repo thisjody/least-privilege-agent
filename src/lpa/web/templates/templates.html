@@ -23,14 +23,14 @@
       <select name="ceiling">{% for v, l in [("LOW", "Low"), ("MED", "Medium")] %}<option value="{{ v }}"{% if t.ceiling == v or (v == "MED" and t.ceiling == "HIGH") %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
     </label>
     <label>Daily limit (accounts)<input name="daily_cap" type="number" min="0" step="1" value="{{ t.daily_cap }}"></label>
-    <div class="actions"><button type="submit" name="do" value="save" class="primary">Save</button></div>
+    <div class="actions"><button type="submit" name="do" value="save" class="primary">Save</button><span class="hint" data-live="Not saved. Press Save to save." aria-live="polite"></span></div>
   </form>
   {% else %}
   <dl class="facts">
     <dt>Approver</dt><dd>{{ t.approver }}</dd>
     <dt>Automatic</dt><dd>{{ "Allowed" if t.auto else "Off" }}</dd>
     <dt>Break rate allowed</dt><dd>{{ '%g' % (t.threshold * 100) }}%</dd>
-    <dt>Highest risk</dt><dd>{{ {"LOW": "Low", "MED": "Medium", "HIGH": "High"}[t.ceiling] }}</dd>
+    <dt>Highest risk</dt><dd>{{ {"LOW": "Low", "MED": "Medium", "HIGH": "Medium (High is never automatic)"}[t.ceiling] }}</dd>
     <dt>Daily limit</dt><dd>{{ "{:,}".format(t.daily_cap) }}</dd>
   </dl>
   <p class="readonly">Only {% if t.approver.startswith("group:") %}members of the Okta group {{ t.approver[6:] }}{% else %}{{ t.approver }}{% endif %} can change this template.</p>

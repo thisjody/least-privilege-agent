@@ -123,7 +123,7 @@ def test_live_dashboard_sign_in_and_an_answer(tmp_path, monkeypatch):
         try:
             r = b.post(f"{base}/templates/save", allow_redirects=False, data={
                 "csrf": form, "permset": "lpa-live", "approver": login, "threshold": "0", "daily_cap": "1",
-                "ceiling": "LOW", "auto": "on"})
+                "ceiling": "LOW", "auto": "on", "do": "save"})
             assert r.status_code == 403 and "account is off" in r.text, (r.status_code, r.text[:200])
         finally:
             admin.post(f"{org}/api/v1/users/{uid}/lifecycle/unsuspend", timeout=20).raise_for_status()

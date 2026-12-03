@@ -293,7 +293,7 @@ def _csrf(cl) -> str:
 def _save(cl, cap: int):
     return cl.post("/templates/save", follow_redirects=False, data={
         "csrf": _csrf(cl), "permset": "admin", "approver": "group:iam-approvers", "threshold": "0",
-        "daily_cap": str(cap), "ceiling": "LOW"})
+        "daily_cap": str(cap), "ceiling": "LOW", "do": "save"})
 
 
 def _cap(eng) -> int:
@@ -351,7 +351,7 @@ def test_okta_is_asked_when_the_change_can_start_not_before_waiting(approvers, o
     with cl:
         token = _csrf(cl)
         form = {"permset": "admin", "approver": "group:iam-approvers", "threshold": "0", "ceiling": "LOW",
-                "csrf": token}
+                "csrf": token, "do": "save"}
         out: dict = {}
         first = threading.Thread(target=lambda: out.update(a=cl.post(
             "/templates/save", data={**form, "daily_cap": "7"}, follow_redirects=False)))

@@ -6,6 +6,7 @@ function recount(form) {
   var total = parseInt(btn.getAttribute("data-total"), 10);
   var n = form.querySelectorAll("input[name=keep]:checked").length;
   btn.textContent = "Remove " + n.toLocaleString("en-US") + " checked, keep " + (total - n).toLocaleString("en-US");
+  btn.disabled = n === 0 || n === total;   // all or none checked: the server refuses it (use Approve or Reject)
 }
 
 document.addEventListener("change", function (e) {
@@ -24,5 +25,11 @@ window.addEventListener("pageshow", function () {
 // Enter in a form submits it through its first submit button, the no-op one (value "none"): stop that here, so the
 // page and its boxes stay as they are. Without scripts the server answers it with "Nothing was changed".
 document.addEventListener("submit", function (e) {
-  if (e.submitter && e.submitter.value === "none") e.preventDefault();
+  if (!(e.submitter && e.submitter.value === "none")) return;
+  e.preventDefault();
+  var live = e.target.querySelector("[data-live]");   // say why, politely, rather than ignore the key
+  if (live) {
+    live.textContent = "";
+    setTimeout(function () { live.textContent = live.getAttribute("data-live"); }, 50);
+  }
 });
