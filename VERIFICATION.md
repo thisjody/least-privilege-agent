@@ -211,6 +211,13 @@ back and that template switched to asking first.
   - docs: the README's claim about the agent narrowed to what it does (it proposes what the rules find, and that can
     go automatically under a template that allows it); the Applied page's undo text matched to what undo restores;
     internal names taken out of the docs and comments; the limits below on undo for accounts that are off.
+
+  A review of those fixes (`4cc224a..6ae188a`, five independent lenses) found three more, each fixed with a test red
+  first: the new helper that names the signed-in person shadowed the sign-in check of the same name, so every card
+  answer failed (`66ef1d9`; the two `signed_in` tests were red on `6ae188a`); a template stored with a `HIGH` ceiling
+  showed as Low on the form, so saving another field would lower it (now shown as Medium, which acts the same,
+  `b486df4`); and an account removed automatically after the card was shown, left unchecked, refused Approve all
+  (`fd0e09a`). The security scan of this round is not recorded here.
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
 - **Security scan of the changes `27fd2bd..e321f5f`** (claude-security, scan changes, medium; verified): no findings.
   A blind review of `cab52cd..e321f5f` found nothing blocking; its three lows are limits below.
