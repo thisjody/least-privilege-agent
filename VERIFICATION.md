@@ -5,7 +5,8 @@ fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (af
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
 path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
 `3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it). The latest code is
-`af46ae2`; the commits after it change only these docs and `.gitignore`.
+`af46ae2`, then `8025039` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
+other commits after it change only these docs and `.gitignore`.
 
 ## The suite
 
@@ -327,6 +328,30 @@ back and that template switched to asking first.
 - **Taking the hosted-gateway path out.** An earlier version ran the agent's tool calls through a hosted gateway
   (Arcade); that path was taken out, which only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
   run; not a new scan or blind review.
+- **The owner's walk of the demo dashboard as an approver (12/3)**, fixed on `fix/walk` (code `8025039`), each with
+  a failing test first in `tests/test_web.py` (red on `c27c320`'s code, green after):
+  - a card's Reject button came first in the form, so Enter answered "rejected", and with "Show all" open and some
+    boxes checked, "Reject" read as "reject the checked ones" (the owner checked 3 to remove and the whole card was
+    rejected). The form's first submit button is now disabled and unnamed, so Enter sends nothing, and a form with no
+    answer is refused; the buttons say what happens: "Approve: remove all N", "Remove N checked, keep M" (rendered
+    for the boxes as served, kept in step by `app.js`; the server still counts the boxes sent) and "Reject: keep all
+    N". The server's guards on Approve all are unchanged (`test_enter_never_submits_an_answer`,
+    `test_a_form_sent_without_an_answer_changes_nothing`, `test_answer_buttons_say_what_is_removed_and_what_is_kept`,
+    `test_approve_except_removes_only_the_checked_accounts`);
+  - the Templates page said "Automatic on" for templates whose removals never go automatically in practice. It now
+    says "Automatic allowed" and lists the conditions `decide.route` enforces that still make a card; a template
+    whose apps push deprovisioning names them, and says "Always asks" when every one does
+    (`test_an_automatic_template_says_allowed_and_when_it_still_asks`,
+    `test_a_template_whose_app_deprovisions_says_it_always_asks`, `test_a_template_with_one_deprovisioning_app_names_it`);
+  - the Record page didn't show how entries link. Each row now shows its id and the id it follows (12 hex, the full
+    value on hover) (`test_the_record_shows_each_entry_and_the_one_it_follows`).
+
+  Full suite on `8025039`, on a Linux box without a Postgres: **421 passed, 10 skipped** (412 + the 9 new tests). Not
+  run on these fixes: a browser. Enter not answering rests on the HTML rule that a disabled default button blocks
+  implicit submission (the markup is tested, and the server refuses a form with no answer either way); the live
+  recount in `app.js` was not run in a browser, and without scripts the "Remove N checked, keep M" counts stay as
+  served. No blind review or security scan ran on this diff yet.
+
 - **The diff of `7ecadda`'s round** (the undo message and the fixture group) had one independent review. It found that an
   older held record could make the message say "restored" while the access was gone and the org wasn't answering;
   fixed in `7ecadda`, with a test that goes red without the fix. The round's other changes were runs, not code.
