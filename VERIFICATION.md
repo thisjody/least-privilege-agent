@@ -329,7 +329,10 @@ back and that template switched to asking first.
 - The approve record carries the signed-in user and their Okta user id (`signed_in`); undo and template-edit records
   name the signed-in user as the actor, without the Okta user id.
 - A signing key is created only for an empty record. A key file replaced by a different key isn't caught when a
-  command runs, only by `lpa verify`, which then fails.
+  command runs, only by `lpa verify`, which then fails. Every command that opens the record needs its key, `lpa export`
+  included (it writes the public key beside the record); a copy of the database without the key can't be exported.
+- `scripts/demo.sh` refuses a workdir a previous demo didn't mark, including one made by a version before the
+  marker; remove that directory yourself or pick another.
 - "Approve all" is refused when a shown account is unchecked; that check reads the form's checkbox fields, so a
   client that posts `approved` without them approves every account on the card, as the button says.
 - One process changes access at a time, on SQLite. An undo or a template switched off in the same moment as an
