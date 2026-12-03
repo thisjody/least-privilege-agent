@@ -379,7 +379,7 @@ back and that template switched to asking first.
       behaviours and why the default is an enabled no-op.
 
   **Browser check** (12/3, headless Chromium through Playwright 1.65.2, on the lid Linux box, against fresh demos of
-  `6163a7e` and `c27c320` cloned from a bundle; dev user `finance.lead`, the tax-prep card of 144 accounts; each
+  `6163a7e`, then `368f4a5`, and `c27c320` cloned from a bundle; dev user `finance.lead`, the tax-prep card of 144 accounts; each
   scenario on a restored copy of the demo database, with the signed record exported and `lpa verify`'d after each):
   - `6163a7e`, JS on: Enter on an account box (default view, and "Show all"), on the select-all box (both views) and
     on the "Show all" link sent no answer and added no record. A Tab walk over all 144 boxes never reached the
@@ -402,7 +402,8 @@ back and that template switched to asking first.
   **Reviews of this diff:** a claude-security scan (high effort) of `c27c320..e6d67c5`: 0 findings, but its
   researchers saw `app.js` and the templates only through the diff; the blind review of the same range read them
   in full and found nothing blocking (its findings are the round-3 fixes above, and one stated limit below). The
-  round-3 fixes (`e6d67c5..368f4a5`) have had neither. Not run: other browsers (Firefox, Safari), a screen reader.
+  round-3 fixes (`e6d67c5..368f4a5`) had one blind review: nothing blocking, every new test red with its fix
+  removed; its findings are stated below under Not covered or fixed in the docs. A claude-security scan (high effort) of `e6d67c5..e6a5cbc`: 0 findings (a light pass, 18 tool calls). Not run: other browsers (Firefox, Safari), a screen reader.
   Without scripts "Remove N checked, keep M" stays disabled (its counts can't follow the boxes), so keeping some
   accounts and removing others needs scripts; "Approve: remove all" and "Reject: keep all" work without them.
 
@@ -418,6 +419,16 @@ back and that template switched to asking first.
   permission set, while `decide` looks only at the class's own grants. So a template can say "Always asks" for a
   class that `decide` would still route automatically. `decide` is what routes; the label can be wrong, the
   routing can't.
+- A card's boxes and the server's count of open accounts can differ while a removal on that card is in flight: the
+  card leaves out only finished removals, the answer leaves out every started one. Then "Remove N checked, keep M"
+  can be refused as "every account is checked" (or "nothing is checked") although the page showed otherwise. It
+  fails safe: refused, nothing recorded. Whether a card can be pending with a removal in flight wasn't checked.
+- Without scripts, "Remove N checked, keep M" stays disabled and the page doesn't say why; unchecking a box and
+  pressing "Approve: remove all" is refused (400). Keeping some accounts needs scripts.
+- The test fake for `apply.approve` refuses an approve-except that keeps nothing, as apply does, but doesn't write
+  apply's `denied` receipt or intersect the kept ids with the class; no test depends on either today. The scripted
+  parts of the page (the Enter stop, the live message, the button's count and enabled state) are tested only by
+  the browser check above, not in the suite.
 
 **What Okta can't tell us**
 - Undo for an `inactive_user` or `contractor_ended` class puts back an assignment for a person whose account is
