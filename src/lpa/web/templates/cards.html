@@ -41,10 +41,10 @@
 
     {% if c.can_act %}
     <div class="actions">
-      <button type="submit" name="answer" value="approved" class="primary">Approve all {{ c.open_ids|length }}</button>
+      <button type="submit" name="answer" value="approved" class="primary">Approve all {{ c.open_ids|length }}{% if c.more %}, including {{ c.open_ids|length - c.shown|length }} not shown{% endif %}</button>
       {% if not c.more %}<button type="submit" name="answer" value="approved_except">Approve checked only</button>{% endif %}
       <button type="submit" name="answer" value="rejected" class="quiet">Reject</button>
-      <span class="hint">{% if c.more %}To keep some accounts, show all first.{% else %}Unchecked accounts keep their access.{% endif %}</span>
+      <span class="hint">{% if c.more %}Approve all removes every account on this card, shown or not. To keep some, show all first.{% else %}Approve all removes every account, checked or not, and is refused if any box is unchecked. To keep the unchecked accounts, use Approve checked only.{% endif %}</span>
     </div>
   </form>
     {% else %}

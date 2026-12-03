@@ -16,7 +16,7 @@
     <label class="check"><input type="checkbox" name="auto"{% if t.auto %} checked{% endif %}> Remove automatically when history allows</label>
     <label>At most this many would have broken (%)<input name="threshold" type="number" min="0" max="100" step="0.1" value="{{ '%g' % (t.threshold * 100) }}"></label>
     <label>Highest risk that may go automatically
-      <select name="ceiling">{% for v, l in [("LOW", "Low"), ("MED", "Medium"), ("HIGH", "High (never goes automatically)")] %}<option value="{{ v }}"{% if t.ceiling == v %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      <select name="ceiling">{% for v, l in [("LOW", "Low"), ("MED", "Medium")] %}<option value="{{ v }}"{% if t.ceiling == v %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
     </label>
     <label>Daily limit (accounts)<input name="daily_cap" type="number" min="0" step="1" value="{{ t.daily_cap }}"></label>
     <div class="actions"><button type="submit" class="primary">Save</button></div>

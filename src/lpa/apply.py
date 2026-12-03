@@ -332,9 +332,13 @@ def _may_answer(t: Template | None, approver: str, groups: tuple[str, ...]) -> b
 
 
 def approve(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, approver: str, evidence_hash: str,
-            answer: str, except_ids: tuple[str, ...] | list[str] = (), groups: tuple[str, ...] | list[str] = ()) -> dict:
-    """``groups`` is the signed-in person's Okta groups; it matters only when the template names a group."""
+            answer: str, except_ids: tuple[str, ...] | list[str] = (), groups: tuple[str, ...] | list[str] = (),
+            signed_in: dict[str, str] | None = None) -> dict:
+    """``groups`` is the signed-in person's Okta groups; it matters only when the template names a group.
+    ``signed_in`` (the dashboard's signed-in user, and their Okta user id) is written into the approve or denied
+    record beside the actor."""
     groups = tuple(groups)
+    who = {"signed_in": dict(signed_in)} if signed_in else {}
     actor = {"user": approver, "agent": "dashboard"}
     with store.tx(eng) as c:
         row = _row(c, class_id)
@@ -355,10 +359,11 @@ def approve(eng: Engine, chain: Chain, adapter: Adapter, *, class_id: str, appro
             why = "approve-except needs at least one grant to keep, and only approve-except takes them"
         if why:
             chain.append("denied", actor=actor, subject=class_id, conn=c,
-                         data={"action": "approve", "answer": answer, "evidence_hash": evidence_hash, "reason": why})
+                         data={"action": "approve", "answer": answer, "evidence_hash": evidence_hash, "reason": why,
+                               **who})
             return {"ok": False, "reason": why}
         a = chain.append("approve", actor=actor, subject=class_id, idem=f"approve:{class_id}:{evidence_hash}", conn=c,
-                         data={"answer": answer, "evidence_hash": evidence_hash, "except_ids": except_ids,
+                         data={"answer": answer, "evidence_hash": evidence_hash, "except_ids": except_ids, **who,
                                **({"as_member_of": approver_group(t.approver)} if approver_group(t.approver) else {})})
         c.execute(update(store.classes).where(C.id == class_id, C.state == "pending",
                                               C.evidence_hash == evidence_hash).values(state=answer))

@@ -287,6 +287,11 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         request.session["groups"] = list(member_of[:MAX_GROUPS])
         return form
 
+    def signed_in(request: Request, user: str) -> dict[str, str]:
+        """Who is signed in, for the record: the dashboard's user, and their Okta user id when Okta signed them in."""
+        sub = None if dev_user else request.session.get("sub")
+        return {"user": user, **({"sub": sub} if isinstance(sub, str) and sub else {})}
+
     def groups(request: Request) -> tuple[str, ...]:
         """The signed-in person's Okta groups: from the ID token at sign-in, then from Okta before each change."""
         if dev_user:
@@ -370,12 +375,21 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             flash(request, "This card was already answered. Nothing was changed.", "warn")
             return back("/cards")
         except_ids: tuple[str, ...] = ()
-        if ans == "approved_except":
+        if ans in ("approved", "approved_except"):
             with eng.connect() as c:   # accounts already removed automatically aren't the approver's to answer
                 done = set(c.execute(select(store.changes.c.grant_id)
                                      .where(store.changes.c.class_id == cid)).scalars())
             in_class = [g for g in json.loads(row["grant_ids"]) if g not in done]
             shown = fields(form, "shown")
+        if ans == "approved":
+            # The boxes start checked, and an unchecked account is meant to keep its access: "Approve all" sent with
+            # one unchecked (an account shown and not kept, or keep fields short of the card) is refused, not applied.
+            keep = set(fields(form, "keep"))
+            seen = set(shown) or (set(in_class) if keep else set())
+            if seen - keep:
+                raise HTTPException(400, "Some accounts are unchecked, and Approve all would remove them too. Nothing "
+                                         "was changed. To keep them, show all accounts and use Approve checked only.")
+        if ans == "approved_except":
             if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
                 raise HTTPException(400, "Show all accounts before approving only the checked ones.")
             keep = set(fields(form, "keep"))
@@ -387,7 +401,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         extra = {"groups": groups(request)} if approver_group(t.approver) else {}
         try:
             await one_change(apply.approve, eng, chain, adapter, class_id=cid, approver=user if extra else t.approver,
-                             evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids, **extra)
+                             evidence_hash=field(form, "evidence_hash"), answer=ans, except_ids=except_ids,
+                             signed_in=signed_in(request, user), **extra)
         except Exception:  # noqa: BLE001 - the admin gets a plain message; the detail goes to the log
             log.exception("approve failed for %s", cid)
             failed = True
@@ -480,7 +495,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         except ValueError:
             pct, cap = -1.0, -1
         approver, ceiling = field(form, "approver").strip(), field(form, "ceiling")
-        if not approver or approver == "group:" or not 0 <= pct <= 100 or cap < 0 or ceiling not in SEVERITY_ORDER:
+        if not approver or approver == "group:" or not 0 <= pct <= 100 or cap < 0 or ceiling not in ("LOW", "MED"):
             flash(request, "Not saved. Check the approver, the break rate (0 to 100), the risk level and the daily "
                            "limit.", "warn")
             return back("/templates")
