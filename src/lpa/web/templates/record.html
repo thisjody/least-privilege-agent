@@ -8,10 +8,10 @@
   {% else %}
   <p class="verify warn" role="alert">Check failed: {{ problems|length|plural("problem") }} in {{ "{:,}".format(total) }} records. First: {{ problems[0] }}</p>
   {% endif %}
-  <p class="sub">Every agent call, decision, approval and change is signed and linked to the one before it. The latest {{ latest|length }} are shown, newest first.</p>
+  <p class="sub">Every agent call, decision, approval and change is signed and linked to the one before it: each entry's "Follows" is the id of the entry before it. The latest {{ latest|length }} are shown, newest first; hover an id for all of it.</p>
 </div>
 <table class="list record">
-  <thead><tr><th class="num">#</th><th>When (UTC)</th><th>What</th><th>Who</th><th>About</th><th>Details</th></tr></thead>
+  <thead><tr><th class="num">#</th><th>When (UTC)</th><th>What</th><th>Who</th><th>About</th><th>Details</th><th>Id</th><th>Follows</th></tr></thead>
   <tbody>
   {% for r in latest %}
   <tr>
@@ -20,7 +20,9 @@
     <td>{{ r.kind }}</td>
     <td>{{ r.actor.user }}{% if r.actor.agent %} <span class="small">via {{ r.actor.agent }}</span>{% endif %}</td>
     <td>{{ r.subject }}</td>
-    <td class="mono small" title="Record {{ r.id }}">{{ r.data }}</td>
+    <td class="mono small">{{ r.data }}</td>
+    <td class="mono small nowrap"><span title="{{ r.id }}">{{ r.id[:12] }}</span></td>
+    <td class="mono small nowrap">{% if r.prev %}<span title="{{ r.prev }}">{{ r.prev[:12] }}</span>{% else %}(first){% endif %}</td>
   </tr>
   {% endfor %}
   </tbody>

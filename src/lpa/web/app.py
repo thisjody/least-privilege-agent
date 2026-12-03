@@ -573,7 +573,7 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
         shown = chain.latest(RECORD_LIMIT)       # read first, so every row shown is covered by the check below
         total, problems = check_record()
         latest = [dict(seq=r["body"]["seq"], at=r["body"]["at"], kind=KIND.get(r["body"]["kind"], r["body"]["kind"]),
-                       actor=r["body"]["actor"], subject=r["body"]["subject"], id=r["id"][:12],
+                       actor=r["body"]["actor"], subject=r["body"]["subject"], id=r["id"], prev=r["body"]["prev"],
                        data=json.dumps(r["body"]["data"], sort_keys=True)[:160])
                   for r in shown]
         return render(request, "record.html", latest=latest, total=total, problems=problems)

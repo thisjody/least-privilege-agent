@@ -954,3 +954,23 @@ def test_a_template_with_one_deprovisioning_app_names_it(world, as_user, fake_ap
     t = tpl_section(as_user("alice").get("/templates").text, "basic")
     assert "Automatic allowed" in t and "zoom" in t and "may delete the account" in t and "teams" not in t
 
+
+# ---- the record shows each entry's id and the id it follows ---------------------------------------------------------
+
+def test_the_record_shows_each_entry_and_the_one_it_follows(world, as_user, fake_apply):
+    eng, chain = world
+    for i in range(3):
+        chain.append("decide", actor={"user": "system", "agent": "lpa"}, subject=f"s{i}", data={"i": i})
+    page = as_user("alice").get("/record").text
+    body = page.split("<tbody>")[1].split("</tbody>")[0]
+    rows = [re.findall(r'title="([0-9a-f]{64})">([0-9a-f]{12})<', tr) for tr in body.split("<tr")[1:]]
+    want = list(reversed(chain.all()))                                   # newest first
+    assert len(rows) == len(want) == 4
+    for shown, r in zip(rows, want):
+        assert shown[0] == (r["id"], r["id"][:12])                       # this entry, short, full in the title
+        if r["body"]["prev"]:
+            assert shown[1] == (r["body"]["prev"], r["body"]["prev"][:12])
+        else:
+            assert len(shown) == 1                                       # the first entry follows nothing
+    for newer, older in zip(rows, rows[1:]):
+        assert newer[1][0] == older[0][0]                                # N's prev is N-1's id
