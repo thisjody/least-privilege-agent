@@ -819,3 +819,14 @@ def test_a_template_ceiling_of_high_is_refused(world, as_user, fake_apply):
     assert "Not saved" in r.text and chain.count() == before
     with eng.connect() as c:
         assert store.get_template(c, "admin").ceiling == "LOW"
+
+
+def test_a_template_stored_with_a_high_ceiling_shows_as_medium(world, as_user, fake_apply):
+    """HIGH never goes automatically, so a HIGH ceiling (which older versions of this form could save) acts as MED.
+    The form shows it as MED, so saving another field keeps what the template does."""
+    eng, _ = world
+    with store.tx(eng) as c:
+        store.put_template(c, Template("admin", "alice", ceiling="HIGH"))
+    page = as_user("alice").get("/templates").text
+    form = page.split('value="admin"')[1].split("</form>")[0]
+    assert '<option value="MED" selected>' in form
