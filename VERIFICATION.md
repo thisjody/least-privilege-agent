@@ -5,7 +5,7 @@ fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (af
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
 path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
 `3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it). The latest code is
-`af46ae2`, then `368f4a5` on `fix/walk` (the dashboard fixes from the owner's walk, under Reviews); the
+`368f4a5` (the dashboard fixes from the owner's walk, under Reviews; before them `af46ae2`); the
 other commits after it change only these docs and `.gitignore`.
 
 ## The suite
