@@ -410,7 +410,12 @@ back and that template switched to asking first.
 - **The diff of `7ecadda`'s round** (the undo message and the fixture group) had one independent review. It found that an
   older held record could make the message say "restored" while the access was gone and the org wasn't answering;
   fixed in `7ecadda`, with a test that goes red without the fix. The round's other changes were runs, not code.
-- **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
+- **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets (last on `9a4bea9`, 151 commits).
+- **Whole tree after the walk fixes** (`9a4bea9`, code `368f4a5`): a blind whole-tree review found nothing that
+  removes, restores or changes a template without the approver or template choosing it, and no hole in the
+  dashboard or gateway; its findings in the apply, decide and import code are stated under Not covered, and its
+  DESIGN finding (the daily cap counts started removals) is fixed. A fresh clone of `9a4bea9` on lid ran the
+  README demo: every number matched, and export and verify passed (4045 records).
 
 ## Not covered
 
@@ -443,6 +448,9 @@ back and that template switched to asking first.
   sign-in in those unread days is not seen until the next collect; `lpa auto` decides again first, on what is read.
 - An archive day counts as read in full if the files hold any event for it, for every app in `OKTA_APPS`. An export
   filtered to some apps or event types, or a day cut short at the archive's first or last day, is taken as complete.
+  The consequence: an app whose events are missing from the export entirely reads as a year with no sign-ins, so
+  every grant to it is unused, the replay shows none broken, and a template that allows it removes them
+  automatically. Check that each watched app has events in the archive before `lpa auto`.
 - The OAuth person check needs Okta user ids or `okta.users.read`.
 
 **Limits by design**
@@ -538,7 +546,18 @@ back and that template switched to asking first.
   record shows it as lpa's removal; an undo then gives it back.
 - Authority comes from the database: templates and classes are read from it when a change is made. A template
   edited through lpa is on the record; one edited in the database directly is not, and `lpa verify` can't see it.
-  Whoever can write the database is trusted.
+  Whoever can write the database is trusted. That covers a class's grants too: an approval is checked against the
+  class's stored evidence hash, which isn't recomputed from its grant ids, and the decide record carries a count,
+  not the ids; so a grant added to an approved class in the database would be removed as approved, and
+  `lpa verify` would pass. `lpa seed` (the demo) writes its templates, some automatic, with no template record.
+- If a template goes automatic, then off, then automatic again on one day with a decide in between, the third
+  decide matches the first's record and writes nothing new, so the class's latest decide record says card while
+  it goes automatically. The template edits that caused it are on the record.
+- An undo writes no record of who asked for it when nothing in the class gets restored (every removal still
+  held, or the process stopping before the first restore); the restores themselves are recorded.
+- A withdrawn class's id can be reused by a later class, and the old one's settled/cap/held records can then
+  apply to the new one. Unlikely; not seen.
+- An Okta assignment with no `created` date isn't held back by the 90-day age guard. Okta returns the date.
 - The session cookie is marked secure only when `LPA_BASE_URL` starts with `https://`; serve the dashboard over
   HTTPS anywhere but loopback.
 - An approver group is written `group:Name` with no space after the colon; `group: Name` never matches.
