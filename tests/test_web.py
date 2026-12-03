@@ -566,7 +566,7 @@ def test_approve_except_works_on_a_card_that_went_automatic_part_way(world, as_u
     r = cl.post("/cards/answer", data=form, follow_redirects=False)
     assert r.status_code == 303, r.text
     assert calls and calls[0]["except_ids"] == (open_ids[0],)
-    assert "Approve all 10" in page
+    assert "Approve: remove all 10" in page
 
 
 @pytest.mark.parametrize("path,kind,form", [
@@ -765,7 +765,7 @@ def test_approve_all_with_an_unchecked_account_is_refused(as_user, fake_apply):
     r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
                                        "evidence_hash": "hash-jira-v1", "answer": "approved",
                                        "shown": shown, "keep": shown[1:]}, follow_redirects=False)
-    assert r.status_code == 400 and "Approve checked only" in r.text and fake_apply.calls == []
+    assert r.status_code == 400 and "Remove checked" in r.text and fake_apply.calls == []
 
 
 def test_approve_all_with_keep_fields_short_of_the_card_is_refused(as_user, fake_apply):
@@ -791,7 +791,7 @@ def test_approve_all_says_it_covers_accounts_not_shown(as_user, fake_apply):
     cl = as_user("alice")
     card = card_html(cl.get("/cards").text, "jira")
     button = re.search(r'value="approved" class="primary">([^<]+)<', card).group(1)
-    assert f"Approve all {PER_CLASS}" in button and f"{PER_CLASS - 8} not shown" in button
+    assert f"Approve: remove all {PER_CLASS}" in button and f"{PER_CLASS - 8} not shown" in button
     full = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
     assert "checked or not" in full and "not shown" not in full
 
@@ -846,3 +846,69 @@ def test_approve_all_ignores_an_unchecked_account_already_removed(world, as_user
                                        "evidence_hash": "hash-jira-v1", "answer": "approved",
                                        "shown": shown, "keep": shown[1:]})
     assert r.status_code == 200 and fake_apply.calls[0][1]["answer"] == "approved"
+
+
+# ---- the answer form says what each button does, and Enter never answers (the owner's walk, 12/3) -------------------
+
+def buttons(form_html):
+    """Each <button> in tree order: (its attributes, its text without tags or extra spaces)."""
+    return [(attrs, " ".join(re.sub(r"<[^>]+>", "", text).split()))
+            for attrs, text in re.findall(r"<button([^>]*)>(.*?)</button>", form_html, re.S)]
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_enter_never_submits_an_answer(as_user, fake_apply, show_all):
+    """Pressing Enter in a form submits it through its first submit button (the "default button"). The first one in
+    the answer form is disabled and carries no answer, so an implicit submission sends nothing: no key and no default
+    can approve or reject a card."""
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"} if show_all else None).text, "jira")
+    form = card.split('<form method="post" action="/cards/answer">')[1].split("</form>")[0]
+    first_attrs, _ = buttons(form)[0]
+    assert 'type="submit"' in first_attrs and "disabled" in first_attrs and "name=" not in first_attrs
+    answers = [a for a, _ in buttons(form) if 'name="answer"' in a]
+    assert answers and all("disabled" not in a for a in answers)
+
+
+def test_a_form_sent_without_an_answer_changes_nothing(world, as_user, fake_apply):
+    eng, _ = world
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "shown": shown, "keep": shown[:3]},
+                follow_redirects=False)
+    assert r.status_code == 400 and fake_apply.calls == []
+    assert class_row(eng, "jira|write|inactive_user")["state"] == "pending"
+
+
+def test_answer_buttons_say_what_is_removed_and_what_is_kept(as_user, fake_apply):
+    cl = as_user("alice")
+    sample = dict((re.search(r'value="(\w+)"', a).group(1), t)
+                  for a, t in buttons(card_html(cl.get("/cards").text, "jira")) if 'name="answer"' in a)
+    assert sample == {"approved": f"Approve: remove all {PER_CLASS}, including {PER_CLASS - 8} not shown",
+                      "rejected": f"Reject: keep all {PER_CLASS}"}
+    full_card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    full = dict((re.search(r'value="(\w+)"', a).group(1), (a, t)) for a, t in buttons(full_card)
+                if 'name="answer"' in a)
+    assert full["approved"][1] == f"Approve: remove all {PER_CLASS}"
+    # every box starts checked (checked = remove), so the page as served removes all and keeps none
+    assert full["approved_except"][1] == f"Remove {PER_CLASS} checked, keep 0"
+    assert f'data-total="{PER_CLASS}"' in full["approved_except"][0]     # app.js keeps the counts live
+    assert full["rejected"][1] == f"Reject: keep all {PER_CLASS}"
+    assert full_card.count('name="keep"') == full_card.count(" checked aria-label=\"Remove ") == PER_CLASS
+
+
+def test_approve_except_removes_only_the_checked_accounts(world, as_user, fake_apply):
+    """Unchanged by the relabel: the server counts the boxes sent. Three checked: those three go, the rest stay."""
+    eng, _ = world
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved_except",
+                                       "shown": shown, "keep": shown[:3]})
+    call = fake_apply.calls[0][1]
+    assert call["answer"] == "approved_except" and call["except_ids"] == tuple(shown[3:])
+    assert r.status_code == 200 and f"keeping {PER_CLASS - 3} accounts" in r.text
+

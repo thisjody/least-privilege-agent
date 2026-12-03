@@ -1,6 +1,22 @@
-// "Select all" for a card's accounts. The page works without it.
+// A card's checkboxes: "Select all", and the "Remove N checked, keep M" button kept in step with the boxes.
+// The page works without it: the server renders the counts as served and counts the boxes actually sent.
+function recount(form) {
+  var btn = form.querySelector("button[data-total]");
+  if (!btn) return;
+  var total = parseInt(btn.getAttribute("data-total"), 10);
+  var n = form.querySelectorAll("input[name=keep]:checked").length;
+  btn.textContent = "Remove " + n.toLocaleString("en-US") + " checked, keep " + (total - n).toLocaleString("en-US");
+}
+
 document.addEventListener("change", function (e) {
   var box = e.target;
-  if (!box.matches("input[data-all]")) return;
-  box.closest("table").querySelectorAll("input[name=keep]").forEach(function (b) { b.checked = box.checked; });
+  if (box.matches("input[data-all]")) {
+    box.closest("table").querySelectorAll("input[name=keep]").forEach(function (b) { b.checked = box.checked; });
+  }
+  if (box.form && box.matches("input[type=checkbox]")) recount(box.form);
+});
+
+// a page restored from the back/forward cache keeps the boxes as they were left
+window.addEventListener("pageshow", function () {
+  document.querySelectorAll("form").forEach(recount);
 });

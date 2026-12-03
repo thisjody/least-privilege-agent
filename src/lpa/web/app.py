@@ -387,8 +387,8 @@ def create_app(eng: Any, chain: receipts.Chain, adapter: Any, *, today: date) ->
             keep = set(fields(form, "keep"))
             seen = (set(shown) or (set(in_class) if keep else set())) & set(in_class)
             if seen - keep:
-                raise HTTPException(400, "Some accounts are unchecked, and Approve all would remove them too. Nothing "
-                                         "was changed. To keep them, show all accounts and use Approve checked only.")
+                raise HTTPException(400, "Some accounts are unchecked, and Remove all would remove them too. Nothing "
+                                         "was changed. To keep them, show all accounts and use Remove checked.")
         if ans == "approved_except":
             if not set(in_class) <= set(shown):          # never remove an account the approver didn't see
                 raise HTTPException(400, "Show all accounts before approving only the checked ones.")
