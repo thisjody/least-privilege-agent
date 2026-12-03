@@ -335,8 +335,8 @@ back and that template switched to asking first.
     (`answer=approved`), so Enter on a checkbox submitted through it: in Chromium, Enter on an account box (default
     view, and with "Show all" open) approved the whole card and removed everyone on it (the browser check below).
     The server's Approve-all guard caught it only when a box was unchecked. A first try at the fix, a disabled
-    hidden first button, was wrong: Chromium skips a disabled button and took Approve anyway (a real-browser run on
-    `dcccefc` showed it). Now the form's first submit button is enabled, out of sight (`visually-hidden`) and out of
+    hidden first button, was wrong: Chromium skips a disabled button and took Approve anyway (a real-browser run of
+    the branch's code before `6163a7e` showed it). Now the form's first submit button is enabled, out of sight (`visually-hidden`) and out of
     the tab order (`tabindex="-1"`, `aria-hidden`), and sends `answer=none`: `app.js` stops that submit in the page,
     and without scripts the server sends the page back with "Nothing was changed", recording nothing. Red:
     `test_enter_never_submits_an_answer` (both views), `test_the_default_button_changes_nothing` (both views).
