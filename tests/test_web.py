@@ -278,7 +278,7 @@ def test_answering_an_answered_card_is_refused(world, as_user, fake_apply):
 def test_failed_approve_is_reported_not_done(world, as_user, fake_apply, monkeypatch):
     eng, _ = world
 
-    def half(eng_, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=()):
+    def half(eng_, chain, adapter, *, class_id, approver, evidence_hash, answer, except_ids=(), signed_in=None):
         with store.tx(eng_) as c:                        # state moved, then the change failed partway
             c.execute(update(store.classes).where(store.classes.c.id == class_id).values(state=answer))
         raise RuntimeError("adapter down")
