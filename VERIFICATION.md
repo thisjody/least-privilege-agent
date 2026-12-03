@@ -4,7 +4,8 @@ What was checked, on which commit, and what isn't covered. Everything ran on a L
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
 second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
 path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
-`3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it).
+`3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it). The latest code is
+`af46ae2`; the commits after it change only these docs and `.gitignore`.
 
 ## The suite
 
@@ -137,7 +138,7 @@ API token for any `lpa` command):
   its 2 calls on an app that person isn't assigned in Okta were refused; the group-held grant was never proposed.
   `decide --org okta` made 3 cards (no history yet, so none could go automatically). Approving one removed that
   assignment in Okta; undo put it back with the same role and privilege; `reconcile` found nothing left to do; a
-  re-import saw only the assignment's new date (see "An undo resets the grant's age"). The 23 receipts verify.
+  re-import saw only the assignment's new date (since then, an undo keeps the grant's original age). The 23 receipts verify.
   Approve and undo ran through the functions the dashboard calls, not through the dashboard itself.
 - the dashboard's Okta sign-in (`tests/test_web_live.py`, `-m live`): `okta_fixtures.py
   --dashboard` made the OIDC web app `lpa-test-dashboard` (code + PKCE, client secret, one redirect,
@@ -221,6 +222,14 @@ back and that template switched to asking first.
   3 of 3 researchers returned) found nothing. A blind review of the same diff found nothing blocking: the new guards
   hold and old records verify (`signed_in` sits inside the signed data); its one medium, which predates this round,
   is a limit below (an account whose removal is in progress).
+- **On `55c37d3`** (the code of `af46ae2`): the README from a fresh clone, on a Linux box: `uv sync --extra web`,
+  `scripts/demo.sh` (every number in "What one run looks like" matched: 4,490 people, 12,068 grants, 13 classes,
+  9,721 proposed, netsuite refused once, 8 automatic and 5 cards with the replay lines quoted, 2,000 applied under
+  the daily caps, record ok at 4,045), then `lpa export` and `lpa verify` (ok). gitleaks over every commit: no leaks.
+  A blind review of the whole tree found nothing high and no unapproved removal path; its findings are limits below
+  (the replay and removals by hand, `lpa auto` and the last import, a removal made by someone else, authority from
+  the database, the cookie over HTTP, the approver group spelling, `--as-user`) or doc fixes (a broken section
+  reference, the command list and adapter contract in DESIGN.md).
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
 - **Security scan of the changes `27fd2bd..e321f5f`** (claude-security, scan changes, medium; verified): no findings.
   A blind review of `cab52cd..e321f5f` found nothing blocking; its three lows are limits below.
@@ -423,8 +432,21 @@ back and that template switched to asking first.
   person has used the app since. Decide doesn't revisit an answered class.
 - Automatic removals in a class that was later switched to ask first, re-routed to a card and rejected can't be undone
   from lpa; put them back in Okta (the record lists each one).
-- The replay counts a grant we removed as a case that didn't break at the cuts after its removal, so a class's break
-  rate leans lower as removals accumulate.
+- The replay doesn't know when a grant ended: a grant removed before a past cut (by lpa or by an admin) counts at
+  that cut as a case that didn't break, so a class's break rate leans lower as removals accumulate, and many removals
+  by hand can bring a class to the case count and break rate that let it go automatically.
+- `lpa auto` decides again on what the last import holds, not on Okta now: a person turned back on, or a grant made
+  admin, since the last `lpa import-okta` can still be removed automatically. Run `lpa import-okta` (and
+  `collect-okta-log`) right before `lpa auto`.
+- If an admin removes a grant between lpa's read of it and its own removal, Okta reports it already gone and the
+  record shows it as lpa's removal; an undo then gives it back.
+- Authority comes from the database: templates and classes are read from it when a change is made. A template
+  edited through lpa is on the record; one edited in the database directly is not, and `lpa verify` can't see it.
+  Whoever can write the database is trusted.
+- The session cookie is marked secure only when `LPA_BASE_URL` starts with `https://`; serve the dashboard over
+  HTTPS anywhere but loopback.
+- An approver group is written `group:Name` with no space after the colon; `group: Name` never matches.
+- `lpa propose --as-user` acts for whoever the operator names; the name is asserted, not signed in.
 
 **Not yet run**
 - Postgres beyond opening, upgrading and importing sign-ins: decide, apply and the dashboard run on SQLite only.

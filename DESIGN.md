@@ -36,7 +36,8 @@ src/lpa/
   gateway/core.py    gate_call(): the one function every agent tool call passes
   agent/tools.py, agent/run.py   the four tools + Claude Agent SDK runner
   web/app.py, web/templates/     server-rendered dashboard
-  cli.py         lpa seed | import-okta | propose | decide | auto | serve | verify | reconcile
+  cli.py         lpa seed | import-okta | import-okta-log | collect-okta-log | import-cloudtrail | policy-init
+                     | propose | decide | auto | reconcile | template | serve | export | anchor | verify
 ```
 
 ## Contracts (code against these exactly)
@@ -73,6 +74,7 @@ src/lpa/
 
 ### Apply and undo
 - `adapters.base.Adapter` (Protocol):
+  - `snapshot(grant: Grant) -> dict` reads the grant as it is now, in the shape `restore` takes; it changes nothing (apply reads it before each removal).
   - `remove(grant: Grant) -> dict` returns `prior`: exactly what restore needs. It is idempotent: removing an absent grant returns the same prior shape, plus `already: True`.
   - `restore(grant: Grant, prior: dict) -> None` is idempotent.
   - `exists(grant: Grant) -> bool`.
