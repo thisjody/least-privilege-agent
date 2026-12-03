@@ -1,20 +1,22 @@
 # Verification
 
-What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv), never
-on a laptop. Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
+What was checked, on which commit, and what isn't covered. Everything ran on a Linux box (Python 3.13, uv). Commits named here: `7fa28b0` (the live runs and the first security scan), `915fe6f` (after the scan
 fixes; the blind review and the fresh-clone docs check ran on it), `99b7eb4` (after fixing what those found; a
-second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the Arcade
-path out, `7ecadda`, the third round (the undo message, a group in the test org, the real-org path run live), and
-`3dc40ca`, the fourth round's fixes merged (the live tests and five more agent runs ran on it).
+second blind review and docs check ran on it), `0b4a45e` (the second round's fixes), `264a8c1`, which took the hosted-gateway
+path out, `7ecadda`, a later fix round (the undo message, a group in the test org, the real-org path run live), and
+`3dc40ca`, the next fix round merged (the live tests and five more agent runs ran on it).
 
 ## The suite
 
-From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`. On `57f6682` (the code of this commit; after the final review and scan, and their fixes): **399 passed,
-8 skipped**, with the postgres extra and a Postgres at hand (`LPA_PG_BIN`), so `tests/test_store_postgres.py` ran
-(3 passed); without one those 3 skip. On `3dc40ca`: 340 passed, 7 skipped. (Before the Arcade path came out the suite had 391 tests: 77 tests covered only that path, and the 2 of them that checked
-what the runner still does were rewritten without it.) The skips are the live tests (`-m live`), which need a real Okta org; they
-were run on their own against one (below). `tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release
-(v1.22.1, checked against its sha256) once into `~/.cache/lpa-openfga`, and skips if it can't.
+From a fresh clone: `uv sync --extra dev --extra web --extra agent`, then `uv run pytest`.
+@@SUITE@@
+On `57f6682` (before the outside review below): 399 passed, 8 skipped, with a Postgres at hand. On `3dc40ca`: 340
+passed, 7 skipped. (Before the hosted-gateway path came out the suite had 391 tests: 77 tests covered only that path,
+and the 2 of them that checked what the runner still does were rewritten without it.) The other skips are the live
+tests (`-m live`), which need a real Okta org; they were run on their own against one (below).
+`tests/test_authz_contract.py` runs a real OpenFGA server: it downloads the pinned release (v1.22.1, Linux, checked
+against its sha256) once into `~/.cache/lpa-openfga`, so it needs the network the first time, and it skips if it
+can't; offline, the counts differ by its tests.
 
 The three guarantees in the README are property tests (`tests/test_invariants_apply.py`,
 `tests/test_invariants_gateway.py`, and the record checks they share). They draw random worlds, faults and
@@ -36,7 +38,7 @@ it passed (192 s, one run, on `3967339`; `5c73856` changes only its comment), an
 full-suite runs in a row (318 passed, 6 skipped each). The 15 earlier clean runs predate the fix. The reproduction
 needed no change to the apply code.
 
-**Postgres** (fifth round). `tests/test_store_postgres.py` runs against a real server when one is at hand
+**Postgres** (a later fix round). `tests/test_store_postgres.py` runs against a real server when one is at hand
 (`LPA_TEST_PG_URL`, or `LPA_PG_BIN` naming a directory with `initdb` and `pg_ctl`); otherwise it skips, except the
 check of the emitted `ALTER`, which needs no server. Run live on Postgres 16.16 (conda-forge build, a throwaway
 cluster on a Unix socket): an older store without `classes.provisioning` opens and upgrades (on `35d2d83` it fails
@@ -57,10 +59,10 @@ scripted in the repo; this list is their record.
 - **Okta.** Routing skips the provisioning branch; missing `features` read as off; provisioning left out of the
   evidence hash; an unread app read as off; wrong token `aud`; no early token refresh; no refresh on 401;
   redirects followed; fixed `jti`; one-hour `exp`; unusable `expires_in` accepted; failed sign-ins counted as use.
-  The person check's token (caveat round): the old retrying fetch (a slow token endpoint held the call, then
+  The person check's token (a later fix round): the old retrying fetch (a slow token endpoint held the call, then
   answered yes); a failed early renewal raised instead of keeping the token; a renewal given the whole budget; no
   minute's wait after a failed renewal; the GET not re-checking the budget after a token fetch.
-- **Okta import cost** (caveat round): the old per-person reads (3,020 requests where 8 do, on the 3,000-person test); no
+- **Okta import cost** (a later fix round): the old per-person reads (3,020 requests where 8 do, on the 3,000-person test); no
   fallback for a page entry without its person; an embedded person not checked against the app user's id.
 - **Okta import.** A gone assignment deleted instead of marked; an in-flight change not skipped; a run with no change
   still writing a receipt; an unchanged grant rewritten; the watched-app filter dropped; errors reading people
@@ -70,11 +72,11 @@ scripted in the repo; this list is their record.
 - **Sign-in history.** Failed sign-ins counted; no dedupe; cursor ignored; cursor committed before the rows; archive
   older than 90 days dropped; app id taken from any target type; byte-order mark kept; gap measured over one import;
   today's partial day written; one-hour overlap; no line-by-line fallback.
-- **Per-app history** (fifth round, `tests/test_history_coverage.py`, written first and seen red on `35d2d83`): an app
+- **Per-app history** (a later fix round, `tests/test_history_coverage.py`, written first and seen red on `35d2d83`): an app
   never read judged on another app's year (all 20 proposed); a new app on a collector that already had a cursor (not
   backfilled, all 20 looked unused); a collector stopped 95 days ago (all 20 daily users proposed); unused measured
   against today rather than the history's end; a hole in an app's history not restarting the run.
-- **The dashboard header and flash** (round5 merge, `tests/test_web.py`): one "History: N days" from the usage table's
+- **The dashboard header and flash** (the same fix round, `tests/test_web.py`): one "History: N days" from the usage table's
   span (both per-app header tests red on `d16ac5d`: an app with 30 days and one stopped 40 days ago both read as
   365 days); the Rejected flash naming the app by `cid.split('|')[0]` (an app `pay|roll%` shown as `pay%7Croll%25`).
 - **Apply.** A removal still in flight finished after its authority was gone (the property test and two unit tests
@@ -92,18 +94,18 @@ scripted in the repo; this list is their record.
   later; the replay counting group-held access; new import rows reusing the old receipt.
 - **Anchors and approvers.** Anchor check ignores a changed id; anchor overwrites an existing seq; group matched by
   substring; group approver ignores the sign-in's `groups` claim.
-- **Asking Okta before a change** (the fourth round). Okta's status ignored by `person_now`; only the first page
+- **Asking Okta before a change** (a later fix round). Okta's status ignored by `person_now`; only the first page
   of groups read; the change routes skipping the Okta check; Okta asked before the form's CSRF check; the Okta call
   on the event loop; the raw Okta error logged. Each turned its tests red. The sign-in id checked against nothing
   (before the fix) turned the copied-cookie test red.
 - **The undo message.** A removal the undo stopped before it was made reported as still removed; an older held
   record (with the removal since landed and the org not answering) reported as restored.
-- **The org a command changes, and class keys** (fix round c2). On `35d2d83` the new tests were red as written:
+- **The org a command changes, and class keys** (a later fix round). On `35d2d83` the new tests were red as written:
   `auto`, `reconcile`, `serve`, `decide` and `policy-init` ran on the fake org over a database imported from Okta,
   and a role with `|` or `#` crashed the second `decide`. Faults then put back one at a time, each turning its tests
   red: `--org fake` accepted on Okta data; no refusal with `OKTA_ORG_URL` set; no refusal with Okta data and no
   `--org`; old-encoding ids not read; `%` not escaped (caught once the property test draws escape-shaped text whole).
-- **The fifth round, Okta and dashboard** (fix/c2-okta, each test run on the code before its fix):
+- **A later fix round, Okta and dashboard** (each test run on the code before its fix):
   - the user name: snapshot and restore without `credentials.userName` (the fake, like Okta, gives a re-created
     assignment the app's template name, so the overridden name comes back wrong; two tests red); a prior from
     before the fix still restores;
@@ -124,7 +126,7 @@ API token for any `lpa` command):
   sign-ins from the System Log; and the per-call person check asks the org over OAuth;
 - `lpa import-okta` loaded 7 direct assignments, 6 people and 3 apps; a second run changed and wrote nothing. A
   temporary change to one test user (made a suspended contractor, then put back) was picked up both ways;
-- the whole path, end to end (the third round): the fixtures now also assign one app to a group.
+- the whole path, end to end (on `7ecadda`): the fixtures now also assign one app to a group.
   `lpa import-okta` loaded 8 assignments (7 direct, 1 through the group) for 6 people; a second run wrote nothing.
   `collect-okta-log` read the test sign-ins; `propose` acting for `lpa-test-1` proposed 5 grants in 3 classes, and
   its 2 calls on an app that person isn't assigned in Okta were refused; the group-held grant was never proposed.
@@ -132,7 +134,7 @@ API token for any `lpa` command):
   assignment in Okta; undo put it back with the same role and privilege; `reconcile` found nothing left to do; a
   re-import saw only the assignment's new date (see "An undo resets the grant's age"). The 23 receipts verify.
   Approve and undo ran through the functions the dashboard calls, not through the dashboard itself.
-- the dashboard's Okta sign-in (the fourth round, `tests/test_web_live.py`, `-m live`): `okta_fixtures.py
+- the dashboard's Okta sign-in (`tests/test_web_live.py`, `-m live`): `okta_fixtures.py
   --dashboard` made the OIDC web app `lpa-test-dashboard` (code + PKCE, client secret, one redirect,
   `http://localhost:8765/callback`, under the password-only test policy). The test gives `lpa-test-1` a fresh
   password (in memory only), serves the dashboard over HTTP with uvicorn against the real org, and drives one cookie jar
@@ -147,19 +149,19 @@ API token for any `lpa` command):
   http://localhost:8765/cards` / `signed in to the dashboard as lpa-test-1@example.com` / `answered the card as the
   signed-in approver (rejected); receipt …` / `suspended in Okta mid-session: the next change was refused (403), and the
   session's cookie no longer signs in; unsuspended again` / `record: 1 receipts verify`. 1 passed.
-- **The user name, live** (fix/c2-okta, `test_live_restore_keeps_an_overridden_user_name`): the test user's name
+- **The user name, live** (`test_live_restore_keeps_an_overridden_user_name`): the test user's name
   in the test SAML app was set by hand to a non-template value, then removed and restored through the adapter; Okta
   had the same user name afterwards (`lpa-test-override-…@example.com` before and after), and the assignment was
   put back to its template name. Run by hand with the old restore body (profile only), Okta gave the re-created
   assignment the template name (`lpa-test-2@example.com`) instead: the bug was real in Okta, not only in the fake.
-- **On `3dc40ca`** (the fourth round's fixes merged): `okta_fixtures.py --signins` made fresh sign-ins (the same three
+- **On `3dc40ca`** (a fix round merged): `okta_fixtures.py --signins` made fresh sign-ins (the same three
   user:app pairs), then every live test ran against the test org, 7 passed:
   `test_authz_people::test_live_okta_removal_counts_on_the_next_call`, `test_okta_adapter::test_live_reads`,
   `test_live_remove_and_restore_round_trip`, `test_live_signins_show_up_as_usage`, `test_okta_org::test_live_import`,
   `test_okta_syslog::test_live_collect`, `test_web_live::test_live_dashboard_sign_in_and_an_answer`.
 
 **The agent** (Claude, in-process, acting for `admin`; agent side in a real OpenFGA with its key, person side from
-the demo org), eight runs: three in the third round, then five on `3dc40ca`. All eight had the same outcome: 31
+the demo org), eight runs: three earlier (`7ecadda`), then five on `3dc40ca`. All eight had the same outcome: 31
 tool calls allowed; the 3 calls on netsuite refused by policy and not retried; 6 classes proposed. The model flagged
 one of its own proposals (warehouse service accounts with periodic use) for review, and `lpa decide` sent that one to
 a card on its replay (5 of 5 past cases would have broken); of the rest, 4 went automatically and salesforce went to
@@ -188,6 +190,22 @@ back and that template switched to asking first.
 
 ## Reviews
 
+- **Outside review of `4cc224a`** (a reviewer reading the whole tree), fixed in this round, each code change with
+  a failing test first (red on `3691498`, the tests alone on `4cc224a`):
+  - a missing `LPA_KEY` beside a record that already had receipts made a new key, forking the chain so `lpa verify`
+    could never pass again; now refused, naming `LPA_KEY` (`tests/test_cli_setup.py`);
+  - "Approve all" with boxes unchecked removed the unchecked accounts; now refused by the server, and the button says
+    when it covers accounts not shown (`tests/test_web.py`);
+  - `lpa propose` with no policy printed a traceback; now one line naming `LPA_TUPLES`, and the README's real-org
+    steps export it;
+  - the approve record named the template's approver, not who was signed in; it now carries `signed_in` (the
+    signed-in user and Okta user id) beside the actor (`tests/test_apply.py`, `tests/test_oidc.py`);
+  - the template form accepted a `HIGH` ceiling the CLI refuses; now refused there too;
+  - `scripts/demo.sh` removed any directory it was given; it now refuses one a previous demo didn't make
+    (`tests/test_demo_script.py`);
+  - docs: the README's claim about the agent narrowed to what it does (it proposes what the rules find, and that can
+    go automatically under a template that allows it); the Applied page's undo text matched to what undo restores;
+    internal names taken out of the docs and comments; the limits below on undo for accounts that are off.
 - **Each part's diff** had an independent read-only review before merge; findings fixed (see the commit messages).
 - **Security scan of the changes `27fd2bd..e321f5f`** (claude-security, scan changes, medium; verified): no findings.
   A blind review of `cab52cd..e321f5f` found nothing blocking; its three lows are limits below.
@@ -204,7 +222,7 @@ back and that template switched to asking first.
   assignments, the dashboard's "today", two messages, the cookie size) or doc fixes (the `privilege` attribute, the
   replay on apps Okta never logs, the demo's class count).
 - **Blind review of `35d2d83`** (a reviewer with no context on how it was built, reading the whole tree): 11
-  findings. Fixed in the fifth round, each with a failing test first: unused measured on all apps' history at once,
+  findings. Fixed in a later fix round, each with a failing test first: unused measured on all apps' history at once,
   so an app with none, or a collector that stopped, went automatic (now per app, and only up to where that app's
   history ends); commands defaulting to the fake org on Okta data; a `|` or `#` in a role crashing decide; Postgres
   stores failing to upgrade (now run on a real Postgres); undo dropping the app user name; approvals blocking the
@@ -282,10 +300,10 @@ back and that template switched to asking first.
   past it, and that case isn't tested.
 - **Docs against a fresh clone** (`915fe6f`, then `99b7eb4`; the second found three small mismatches, fixed): every number matched; four places a new reader would get stuck (uv
   on the PATH, the undo step's user, the offline check reading an empty record, settings never named) are fixed.
-- **Taking the Arcade path out** (Arcade's hosted tool calls and its Contextual Access hooks, which earlier commits
-  ran live) only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
+- **Taking the hosted-gateway path out.** An earlier version ran the agent's tool calls through a hosted gateway
+  (Arcade); that path was taken out, which only deleted code and dependencies. It had the suite, both property tests, gitleaks and one live agent
   run; not a new scan or blind review.
-- **The third round's diff** (the undo message and the fixture group) had one independent review. It found that an
+- **The diff of `7ecadda`'s round** (the undo message and the fixture group) had one independent review. It found that an
   older held record could make the message say "restored" while the access was gone and the org wasn't answering;
   fixed in `7ecadda`, with a test that goes red without the fix. The round's other changes were runs, not code.
 - **History:** gitleaks 8.18.4 (checksum verified) over every commit: no secrets.
@@ -293,6 +311,9 @@ back and that template switched to asking first.
 ## Not covered
 
 **What Okta can't tell us**
+- Undo for an `inactive_user` or `contractor_ended` class puts back an assignment for a person whose account is
+  suspended or deactivated. Whether Okta accepts that wasn't run live; if it refuses, the undo stays in flight (the
+  record says so) until fixed by hand.
 - A deactivated person who is still assigned counts as assigned; a contractor counts as ended only once the account
   is off (Okta has no contract end date); a service or break-glass account is recognised only by its `userType`.
 - Usage is sign-ins: access used without a sign-in Okta sees (API tokens, long sessions) looks unused, and the
@@ -305,6 +326,12 @@ back and that template switched to asking first.
 - The OAuth person check needs Okta user ids or `okta.users.read`.
 
 **Limits by design**
+- The approve record carries the signed-in user and their Okta user id (`signed_in`); undo and template-edit records
+  name the signed-in user as the actor, without the Okta user id.
+- A signing key is created only for an empty record. A key file replaced by a different key isn't caught when a
+  command runs, only by `lpa verify`, which then fails.
+- "Approve all" is refused when a shown account is unchecked; that check reads the form's checkbox fields, so a
+  client that posts `approved` without them approves every account on the card, as the button says.
 - One process changes access at a time, on SQLite. An undo or a template switched off in the same moment as an
   automatic removal can let that one removal through; it is on the record, and `lpa reconcile --org okta` (run it on a schedule)
   puts it back. The daily cap holds for one `lpa auto` at a time.
@@ -341,12 +368,12 @@ back and that template switched to asking first.
   then treats it as set by hand (so a later template or email change no longer reaches it) wasn't checked live.
 - The agent's gate takes its org from `LPA_ORG` (or `OKTA_ORG_URL`) without checking what the database holds, so
   `propose` doesn't refuse the fake org on a database of Okta grants the way the other commands do.
-- A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on lid), and
+- A signed-in person can post a form up to 16 MiB, which costs about 140 MB of memory to parse (measured on a Linux box), and
   nothing limits how many are parsed at once, so one person sending many at once can exhaust the dashboard's memory
   (a restart signs everyone out). Bounding it in the app was tried and taken out: it let slow uploads hold up every
   change. Put a request-size and concurrency limit in a proxy in front.
 - The form cap reads the stated `Content-Length`. The server in the lock file (uvicorn with h11) refuses a chunked
-  body that also states a length and stops a longer body at the stated length (checked on lid); another server or
+  body that also states a length and stops a longer body at the stated length (checked on a Linux box); another server or
   a proxy in front should do the same.
 - The record page's full check runs under one lock at most once a minute; while it runs, other viewers' record
   checks wait on it, each holding a worker thread, so a signed-in viewer reloading it many times at once can stall
