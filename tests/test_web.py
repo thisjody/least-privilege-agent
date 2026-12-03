@@ -830,3 +830,19 @@ def test_a_template_stored_with_a_high_ceiling_shows_as_medium(world, as_user, f
     page = as_user("alice").get("/templates").text
     form = page.split('value="admin"')[1].split("</form>")[0]
     assert '<option value="MED" selected>' in form
+
+
+def test_approve_all_ignores_an_unchecked_account_already_removed(world, as_user, fake_apply):
+    """An account removed automatically after the card was shown isn't part of the answer, so leaving its box
+    unchecked doesn't refuse Approve all."""
+    eng, _ = world
+    cl = as_user("alice")
+    card = card_html(cl.get("/cards", params={"all": "jira|write|inactive_user"}).text, "jira")
+    shown = re.findall(r'name="shown" value="([^"]+)"', card)
+    with store.tx(eng) as c:
+        c.execute(insert(store.changes), [dict(grant_id=shown[0], class_id="jira|write|inactive_user", intent="i-x",
+                                               done="d-x", prior="{}")])
+    r = cl.post("/cards/answer", data={"csrf": csrf_of(card), "class_id": "jira|write|inactive_user",
+                                       "evidence_hash": "hash-jira-v1", "answer": "approved",
+                                       "shown": shown, "keep": shown[1:]})
+    assert r.status_code == 200 and fake_apply.calls[0][1]["answer"] == "approved"
