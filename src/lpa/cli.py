@@ -147,7 +147,7 @@ def import_okta_log(db, path, apps):
 @main.command("collect-okta-log")
 @db_opt
 def collect_okta_log(db):
-    """Read new sign-ins from the live Okta System Log (OKTA_ORG_URL, OKTA_API_TOKEN, OKTA_APPS) since the last
+    """Read new sign-ins from the live Okta System Log (OKTA_ORG_URL, OKTA_APPS, and the service app or API token) since the last
     run; the first run reads the 90 days Okta keeps. Run it daily so history grows past 90 days."""
     from lpa.adapters.okta import OktaAdapter
     from lpa.importers import okta_syslog

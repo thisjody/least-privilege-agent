@@ -1,5 +1,5 @@
 """The Okta adapter against the HTTP-level fake: 429/backoff, pagination, lost responses, ids, the System Log.
-Live checks at the bottom run only with OKTA_ORG_URL and OKTA_API_TOKEN set."""
+Live checks at the bottom run only with OKTA_ORG_URL and a credential (the OAuth service app, or OKTA_API_TOKEN)."""
 from __future__ import annotations
 
 import json
